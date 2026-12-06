@@ -17,28 +17,38 @@ import psutil
 from app import shell
 
 
-def _find_pids() -> list[int]:
-    """当前正在跑的 ``du -s /etc`` 子进程（用精确 cmdline 避免误匹配）。"""
+def _find_pids(target: str) -> list[int]:
+    """当前正在跑的 ``du -s <target>`` 子进程（用精确 cmdline 避免误匹配）。"""
+    want = ["du", "-s", target]
     pids = []
     for proc in psutil.process_iter(["cmdline"]):
         try:
-            if proc.info["cmdline"] == ["du", "-s", "/etc"]:
+            if proc.info["cmdline"] == want:
                 pids.append(proc.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return pids
 
 
-def test_heavy_commands_are_capped():
+def test_heavy_commands_are_capped(tmp_path):
     """6 个并发 du，同时存活的不超过 HEAVY_LIMIT（2）。"""
+    # 扫自建目录而不是 /usr、/etc：/usr 在 2 核 CI runner 上单个就要十几秒，
+    # 6 个排队会撞上 QUEUE_TIMEOUT 与单项超时；/etc 下有非 root 读不了的子目录，
+    # du 会以非 0 退出。测的是闸门，不该依赖宿主机的磁盘速度与权限。
+    target = tmp_path / "tree"
+    target.mkdir()
+    # 1 万个文件：单个 du 约 0.05–0.1 秒，10ms 轮询仍能观测到并发重叠（实测峰值 2），
+    # 太快的话峰值恒为 1，闸门坏了也测不出来；再多则 Windows 上会撞排队上限。
+    for i in range(10000):
+        (target / f"f{i}").write_bytes(b"x")
+    path = str(target)
+
     async def scenario():
-        # 目标取 /etc 而不是 /usr：/usr 在 2 核 CI runner 上单个就能跑十几秒，
-        # 6 个排队会撞上 QUEUE_TIMEOUT / 单项超时，测的是闸门而不是磁盘速度。
-        tasks = [asyncio.create_task(shell.run(["du", "-s", "/etc"], timeout=20))
+        tasks = [asyncio.create_task(shell.run(["du", "-s", path], timeout=20))
                  for _ in range(6)]
         peak = 0
         while not all(t.done() for t in tasks):
-            peak = max(peak, len(_find_pids()))
+            peak = max(peak, len(_find_pids(path)))
             await asyncio.sleep(0.01)
         results = await asyncio.gather(*tasks)
         return peak, results

@@ -6,8 +6,6 @@
 
 from __future__ import annotations
 
-import types
-
 from app import alerts as alerts_mod
 from app.alerts import AlertManager
 

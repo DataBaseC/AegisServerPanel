@@ -176,16 +176,17 @@ async def mounts():
 
 @router.post("/mount", dependencies=[Depends(require_internal)])
 async def mount(body: MountBody, request: Request):
-    if not is_root():
-        raise HTTPException(403, "挂载需要以 root 运行本服务")
     if not os.path.isabs(body.mountpoint):
         raise HTTPException(400, "挂载点必须是绝对路径")
     # 挂载会"遮挡"挂载点以下的内容：挂到 /etc 或 /root 上，系统配置与凭据
     # 就被整个盖住了（下次重启还可能起不来）。这几个目录不允许做挂载点。
+    # 路径守卫放在 root 检查之前：非 root 部署也要能拒绝，而不是先报权限。
     mountpoint = os.path.normpath(os.path.abspath(body.mountpoint))
     for blocked_dir in ("/etc", "/root", "/boot", "/proc", "/sys", "/dev"):
         if mountpoint == blocked_dir or mountpoint.startswith(blocked_dir + "/"):
             raise HTTPException(400, f"不允许把 {blocked_dir} 及其子路径作为挂载点")
+    if not is_root():
+        raise HTTPException(403, "挂载需要以 root 运行本服务")
     os.makedirs(body.mountpoint, exist_ok=True)
     cmd = ["mount"]
     if body.fstype:
@@ -222,11 +223,11 @@ def _unmount_block_reason(path: str) -> str | None:
 
 @router.post("/unmount", dependencies=[Depends(require_internal)])
 async def unmount(body: UnmountBody, request: Request):
-    if not is_root():
-        raise HTTPException(403, "卸载需要以 root 运行本服务")
     blocked = _unmount_block_reason(body.path)
     if blocked:
         raise HTTPException(400, blocked)
+    if not is_root():
+        raise HTTPException(403, "卸载需要以 root 运行本服务")
     cmd = ["umount"] + (["-f"] if body.force else []) + ["--", body.path]
     result = await shell.run(cmd, timeout=30)
     if not result.ok:

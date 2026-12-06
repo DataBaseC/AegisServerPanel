@@ -18,11 +18,11 @@ from app import shell
 
 
 def _find_pids() -> list[int]:
-    """当前正在跑的 ``du -s /usr`` 子进程（用精确 cmdline 避免误匹配）。"""
+    """当前正在跑的 ``du -s /etc`` 子进程（用精确 cmdline 避免误匹配）。"""
     pids = []
     for proc in psutil.process_iter(["cmdline"]):
         try:
-            if proc.info["cmdline"] == ["du", "-s", "/usr"]:
+            if proc.info["cmdline"] == ["du", "-s", "/etc"]:
                 pids.append(proc.pid)
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
@@ -32,7 +32,9 @@ def _find_pids() -> list[int]:
 def test_heavy_commands_are_capped():
     """6 个并发 du，同时存活的不超过 HEAVY_LIMIT（2）。"""
     async def scenario():
-        tasks = [asyncio.create_task(shell.run(["du", "-s", "/usr"], timeout=20))
+        # 目标取 /etc 而不是 /usr：/usr 在 2 核 CI runner 上单个就能跑十几秒，
+        # 6 个排队会撞上 QUEUE_TIMEOUT / 单项超时，测的是闸门而不是磁盘速度。
+        tasks = [asyncio.create_task(shell.run(["du", "-s", "/etc"], timeout=20))
                  for _ in range(6)]
         peak = 0
         while not all(t.done() for t in tasks):

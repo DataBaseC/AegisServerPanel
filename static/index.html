@@ -8,6 +8,7 @@
 <title>ServerPanel · 系统控制台</title>
 <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="/static/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/static/icon-192.png">
 <link rel="stylesheet" href="/static/vendor/xterm.css">
 <link rel="stylesheet" href="/static/style.css">
 </head>
@@ -96,8 +97,11 @@
 <div id="modal-root"></div>
 <div id="toast-wrap"></div>
 
-<script src="/static/vendor/xterm.js"></script>
-<script src="/static/vendor/addon-fit.js"></script>
-<script src="/static/app.js"></script>
+<!-- defer：四个脚本并行下载、按序执行（原本串行等 3 个 RTT；移动网络约省 200~300ms）。
+     没有任何内联脚本依赖它们，所以 defer 不改变执行语义。 -->
+<script defer src="/static/core/live.js"></script>
+<script defer src="/static/core/api.js"></script>
+<script defer src="/static/core/table.js"></script>
+<script defer src="/static/app.js"></script>
 </body>
 </html>

@@ -272,5 +272,41 @@ class Trash:
             return {"count": len(self._entries), "bytes": total,
                     "retention_days": _retention_days()}
 
+    def maintain(self) -> dict:
+        """运行期维护（2.1 迭代 C）：按天数 + 总量清理，返回统计。
+
+        原来 ``_cleanup_old`` 只在进程启动时跑一次——长跑面板等于永不清理，
+        回收站会一直涨到写盘失败。这里由后台每隔几小时调用一次：
+        先按保留天数删，再在超过 ``security.trash_max_bytes`` 时按"最旧优先"
+        删到配额的 80%（留出余量，避免每轮都贴着上限反复清）。
+        """
+        from .prefs import prefs
+
+        removed = 0
+        freed = 0
+        with self._lock:
+            self._cleanup_old()
+            limit = int(prefs.get("security.trash_max_bytes") or 0)
+            total = sum(e.size for e in self._entries if os.path.lexists(e.stored))
+            if limit and total > limit:
+                target = int(limit * 0.8)
+                keep = []
+                for entry in sorted(self._entries, key=lambda e: e.ts):
+                    if total <= target:
+                        keep.append(entry)
+                        continue
+                    try:
+                        if os.path.lexists(entry.stored):
+                            freed += entry.size
+                            total -= entry.size
+                        self._remove_stored(entry)
+                        removed += 1
+                    except OSError:
+                        keep.append(entry)  # 删不掉的保留在索引里，下次再试
+                if removed:
+                    self._entries = keep
+                    self._save()
+            return {"removed": removed, "freed": freed, "bytes": total}
+
 
 trash = Trash()

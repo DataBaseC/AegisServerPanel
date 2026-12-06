@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import os
 import shutil
 import struct
 import time
@@ -1222,6 +1221,30 @@ def test_security_headers_and_csp(authed):
                  "form-action 'self'", "frame-ancestors 'none'"):
         assert part in csp, csp
     assert "strict-transport-security" not in r.headers
+
+
+def test_csp_allows_same_origin_websocket(authed):
+    """旧 Chrome(<71) / iOS 15 Safari 的 'self' 不覆盖 ws://，网页终端会连不上。
+
+    所以 CSP 必须按 Host 显式带出同源的 ws/wss（2.1 迭代 E）。
+    """
+    r = authed.get("/")
+    csp = r.headers["content-security-policy"]
+    host = r.request.headers.get("host") or "testserver"
+    assert f"ws://{host}" in csp, csp
+    assert f"wss://{host}" in csp, csp
+
+
+def test_csp_rejects_header_injection_via_host():
+    """Host 头是攻击者可控的：带分号/引号时必须退化成基线 CSP，不能注入指令。"""
+    from app.main import _csp_for
+
+    evil = _csp_for("evil.example; script-src *")
+    assert "script-src" not in evil
+    assert "ws://" not in evil
+    # 正常 Host（含端口与 IPv6 方括号）应被接受
+    assert "ws://127.0.0.1:8787" in _csp_for("127.0.0.1:8787")
+    assert "ws://[::1]:8787" in _csp_for("[::1]:8787")
 
 
 def test_sha256sums_manifest_current():

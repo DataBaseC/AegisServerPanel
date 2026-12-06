@@ -7,6 +7,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -18,6 +19,7 @@ from ..auth import client_ip, require_auth, require_internal
 from ..config import MODE_INTERNAL, config
 from ..metrics import basic_info, metrics, top_processes
 from ..prefs import prefs
+from ..snapshot import ready_payload
 from ..utils import is_root
 
 router = APIRouter(prefix="/api/system", tags=["system"], dependencies=[Depends(require_auth)])
@@ -42,11 +44,24 @@ async def info():
 
 @router.get("/metrics")
 async def current_metrics():
-    # 采样含 psutil 系统调用，PRoot 上单次可达数百毫秒，绝不能阻塞事件循环
-    data = await asyncio.to_thread(metrics.sample)
-    data["mode"] = config.mode  # 前端据此实时感知模式变化
-    data["sample_interval"] = 10 if prefs.get("power.save_mode") else 2
-    return data
+    """实时指标：只读后台采集器发布的快照（采集与查询分离，2.1）。
+
+    2.1 之前这里每次请求都跑一遍全量 psutil，并把结果写回采样基线：5 个标签页
+    相当于每秒 2.5 次重复采样，历史曲线被请求节奏污染（速率出现 0 或翻倍）。
+    现在请求成本 = 一次字典拷贝；采集周期与「低功耗模式」由后台统一控制。
+    """
+    got = metrics.latest()
+    if got is None:
+        # 服务刚启动、首轮采样还没完成（lifespan 会先采一次，正常见不到）
+        raise HTTPException(503, "指标采集尚未就绪，请稍后刷新")
+    data, age = got
+    interval = 10 if prefs.get("power.save_mode") else 2
+    # 统一走 snapshot.ready_payload（2.1）：stale/age 的判定只许一处实现，
+    # 否则"3 个周期"这个口径迟早会在两处漂移
+    payload = ready_payload(data, interval, age)
+    payload["mode"] = config.mode  # 前端据此实时感知模式变化
+    payload["sample_interval"] = interval
+    return payload
 
 
 @router.get("/history")
@@ -60,7 +75,12 @@ async def history(period: str = "1h"):
     if points:
         return {"points": points, "interval": RANGES[period][1],
                 "source": "sqlite", "range": period}
-    return {"points": metrics.history_list(), "interval": 2, "source": "memory"}
+    # 内存回落：interval 要跟当前采样节奏一致（低功耗模式是 10 秒），
+    # range 也补上——两个分支的字段集合必须一致，否则按 sqlite 分支写的
+    # 前端/脚本在"库还没数据"时会拿到 undefined。
+    interval = 10 if prefs.get("power.save_mode") else 2
+    return {"points": metrics.history_list(), "interval": interval,
+            "source": "memory", "range": period}
 
 
 @router.get("/processes")
@@ -68,8 +88,8 @@ async def processes(limit: int = 15, sort: str = "cpu"):
     return top_processes(limit=max(1, min(limit, 100)), sort=sort)
 
 
-@router.get("/network")
-async def network():
+def _collect_network() -> dict:
+    """读网卡 / 地址 / 计数（同步，调用方负责放线程池）。"""
     import psutil
 
     # Android / PRoot 会把内核的 PermissionError 直接抛出来（不是 psutil.Error）：
@@ -107,6 +127,24 @@ async def network():
             "packets_recv": nic.packets_recv if nic else 0,
         })
     return {"interfaces": interfaces, "degraded": degraded}
+
+
+# 网卡列表 / 地址 / 状态变化很慢（秒级通量才变），而前端 6 秒轮询一次。
+# 5 秒 TTL 缓存 + 线程池执行：多标签页不再放大成 N 倍 /proc 读取，
+# 也避免 psutil 的系统调用直接跑在事件循环上（慢盘 / PRoot 上会卡顿）。
+_NETWORK_CACHE: tuple[float, dict] | None = None
+_NETWORK_TTL = 5.0
+
+
+@router.get("/network")
+async def network():
+    global _NETWORK_CACHE
+    now = time.monotonic()
+    if _NETWORK_CACHE is not None and now - _NETWORK_CACHE[0] < _NETWORK_TTL:
+        return _NETWORK_CACHE[1]
+    data = await asyncio.to_thread(_collect_network)
+    _NETWORK_CACHE = (now, data)
+    return data
 
 
 @router.get("/capabilities")

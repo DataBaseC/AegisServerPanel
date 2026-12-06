@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 DEFAULT_PARAM_RE = r"[\w./:@=,\- ]{0,200}"
 

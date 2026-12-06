@@ -202,6 +202,41 @@ async def _health_probe(request: Request) -> dict | None:
     return await asyncio.to_thread(_fetch)
 
 
+# ---------------------------------------------------------------- 自检
+
+
+@router.get("/selfcheck")
+async def selfcheck(_session: dict = Depends(require_internal)):
+    """自检快照（2.1 迭代 C）：卡顿 / fd / 线程 / 子进程 / 体积 / 会话数。
+
+    给"跑了一年的面板"用的：出问题先看这里，而不是 SSH 上去 top。
+    只读、低频（前端按需拉取），不参与任何轮询。
+    """
+    from ..auth import sessions
+    from ..health import check_health, report
+    from ..snapshot import snapshots
+    from .log_routes import stream_stats
+    from .terminal_routes import terminal_stats
+
+    # report() 会 os.walk 临时目录 + 读 /proc（同步 IO）：必须下线程池。
+    # 自检现在打开设置页就自动跑，直接调等于把整个事件循环按住——
+    # 这正是本项目反复强调"同步调用不进线程池就冻住整站"的同一条原则。
+    data = await asyncio.to_thread(report)
+    # 只读：不写审计（selfcheck 是用户主动点开的，不能反过来制造事件）
+    data["problems"] = check_health(record=False)
+    metrics = snapshots.metrics()
+    processes = snapshots.processes()
+    data["collector"] = {
+        "metrics_age_s": round(metrics[1], 1) if metrics else None,
+        "processes_age_s": round(processes[1], 1) if processes else None,
+    }
+    data["sessions"] = sessions.count()
+    data["audit"] = audit.stats()   # 积压/丢弃：丢事件属于安全事件，必须可见
+    data["terminal"] = terminal_stats()
+    data["log_streams"] = stream_stats()
+    return data
+
+
 # ---------------------------------------------------------------- prefs
 
 
@@ -409,7 +444,9 @@ async def export_config(include_secrets: bool = False,
     filename = f"serverpanel-config-{stamp}.zip"
     return StreamingResponse(
         buffer, media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"',
+                 # zip 已压缩，再过一遍 gzip 只是烧 CPU
+                 "Content-Encoding": "identity"},
     )
 
 

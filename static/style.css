@@ -1006,6 +1006,8 @@ table.data th.sortable:hover { color: var(--tx-0); }
 @media (max-width: 720px) {
   /* 手机上权限/所有者列让位给动作按钮 */
   .file-hide-sm { display: none; }
+  /* 键控表格（SPTable）的次要列：窄屏隐藏，避免为了点"结束"横向拖半屏 */
+  .col-hide-sm { display: none; }
 }
 
 /* 窄屏（≤640px）：顶栏换行，统计条独占一行，避免 h1 被挤成竖排 */

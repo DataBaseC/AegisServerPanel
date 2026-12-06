@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 import contextlib
 import os
 
@@ -10,6 +11,7 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocket
 
 from .. import shell
 from ..auth import authenticate_ws, require_auth
+from ..cache import ttl_cache
 from ..config import config
 from ..utils import log_dir_reason
 
@@ -93,18 +95,30 @@ async def journal(lines: int = 200, unit: str = "", priority: str = "", since: s
             "error": None if result.ok else (result.err or result.out).strip()[:2000]}
 
 
-@router.get("/dmesg")
-async def dmesg(lines: int = 200):
-    if not shell.available("dmesg"):
-        raise HTTPException(400, "本机缺少 dmesg，无法读取内核日志")
-    lines = max(1, min(lines, 5000))
+@ttl_cache(2.0)
+async def _dmesg_raw() -> str:
+    """取内核日志原文（末尾 6000 行封顶），2 秒内多次请求共用一次。
+
+    Linux 的 dmesg 没有"只要最后 N 行"的参数，只能全量输出再在内存里切——
+    实测全量跑一次约 180ms，而日志页默认 3 秒轮询、多开几个标签就是成倍
+    重复 fork。内核日志 2 秒内不会变，缓存原文、按需切片即可。
+    """
     result = await shell.run(["dmesg", "--time-format=iso"], timeout=20)
     if not result.ok:
         # 部分系统需要显式提升权限
         result = await shell.run(["dmesg"], timeout=20)
     if not result.ok:
         raise HTTPException(500, (result.err or result.out).strip()[:2000] or "读取内核日志失败")
-    return {"lines": result.out.splitlines()[-lines:]}
+    return "\n".join(result.out.splitlines()[-6000:])
+
+
+@router.get("/dmesg")
+async def dmesg(lines: int = 200):
+    if not shell.available("dmesg"):
+        raise HTTPException(400, "本机缺少 dmesg，无法读取内核日志")
+    lines = max(1, min(lines, 5000))
+    raw = await _dmesg_raw()
+    return {"lines": raw.splitlines()[-lines:]}
 
 
 @router.get("/tail")
@@ -193,8 +207,47 @@ async def _run_log_stream(websocket: WebSocket, process) -> None:
             await websocket.close()
 
 
+# 日志跟随的并发上限（2.1 迭代 C）：每个连接是一个 ``tail -F`` 子进程
+# （fd + 进程 + 内存），多标签页或脚本循环重连会不断堆积。超限直接拒绝，
+# 客户端走自己的重连退避；名额用 finally 归还，异常路径不泄漏。
+MAX_LOG_STREAMS = 8
+_active_streams = 0
+_streams_lock = threading.Lock()
+
+
+def _acquire_stream() -> bool:
+    global _active_streams
+    with _streams_lock:
+        if _active_streams >= MAX_LOG_STREAMS:
+            return False
+        _active_streams += 1
+        return True
+
+
+def _release_stream() -> None:
+    global _active_streams
+    with _streams_lock:
+        _active_streams = max(0, _active_streams - 1)
+
+
+def stream_stats() -> dict:
+    """日志跟随占用（自检用）。"""
+    return {"active": _active_streams, "max": MAX_LOG_STREAMS}
+
+
 @stream_router.websocket("/ws")
 async def log_stream(websocket: WebSocket):
+    """日志跟随入口：先过并发闸门，再进入真正的会话逻辑。"""
+    if not _acquire_stream():
+        await websocket.close(code=1013)
+        return
+    try:
+        await _log_stream_session(websocket)
+    finally:
+        _release_stream()
+
+
+async def _log_stream_session(websocket: WebSocket):
     """实时跟随日志文件（2.0 M2）：``tail -F`` + WebSocket 推送。
 
     仅支持白名单内的普通文件；路径校验与 /file 完全相同（realpath + 白名单），

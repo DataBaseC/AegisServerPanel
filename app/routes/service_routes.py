@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from .. import shell
+from ..cache import ttl_cache
 from ..audit import AuditEvent, audit
 from ..auth import client_ip, require_auth, require_internal
 
@@ -42,9 +43,13 @@ def _validate_unit(name: str) -> str:
     return name if "." in name else f"{name}.service"
 
 
-@router.get("")
-async def list_services(q: str = "", state: str = "all"):
-    _require_systemd()
+@ttl_cache(4.0)
+async def _load_services() -> list[dict]:
+    """取服务清单（两次 systemctl fork）。缓存 4 秒——前端 5 秒轮询时基本命中。
+
+    过滤与排序留在端点里做，所以搜索框与状态筛选不受缓存影响；异常不缓存，
+    一次瞬时失败不会在窗口内持续复现。
+    """
     result = await shell.run(
         ["systemctl", "list-units", "--type=service", "--all", "--no-pager",
          "--no-legend", "--plain"], timeout=20
@@ -70,14 +75,6 @@ async def list_services(q: str = "", state: str = "all"):
             continue
         unit, load, active, sub = parts[0], parts[1], parts[2], parts[3]
         description = parts[4].strip() if len(parts) > 4 else ""
-        if q and q.lower() not in unit.lower() and q.lower() not in description.lower():
-            continue
-        if state == "running" and active != "active":
-            continue
-        if state == "failed" and active != "failed":
-            continue
-        if state == "stopped" and active == "active":
-            continue
         services.append({
             "unit": unit,
             "load": load,
@@ -86,7 +83,21 @@ async def list_services(q: str = "", state: str = "all"):
             "description": description,
             "enabled": enabled_map.get(unit, "unknown"),
         })
+    return services
 
+
+@router.get("")
+async def list_services(q: str = "", state: str = "all"):
+    _require_systemd()
+    needle = q.lower()
+    services = [
+        service for service in await _load_services()
+        if (not needle or needle in service["unit"].lower()
+            or needle in service["description"].lower())
+        and not (state == "running" and service["active"] != "active")
+        and not (state == "failed" and service["active"] != "failed")
+        and not (state == "stopped" and service["active"] == "active")
+    ]
     order = {"active": 0, "failed": 1, "inactive": 2}
     services.sort(key=lambda s: (order.get(s["active"], 3), s["unit"]))
     return {"total": len(services), "services": services}
@@ -124,6 +135,9 @@ async def service_action(name: str, body: ActionBody, request: Request):
     audit.record(AuditEvent(action="service_action", target=unit,
                             summary=ACTIONS[body.action], source="web",
                             ip=client_ip(request)))
+    # 动作成功后立刻让列表缓存失效（2.1 审计修复）：否则前端 700ms 后的刷新
+    # 会读到最多 4 秒前的旧状态，用户以为"点了重启没反应"。
+    _load_services.invalidate()
     return {"ok": True, "message": f"{unit} {ACTIONS[body.action]}成功"}
 
 

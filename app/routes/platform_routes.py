@@ -93,10 +93,17 @@ def _capabilities() -> dict:
     }
 
 
-def _diagnostics_zip() -> io.BytesIO:
+def _diagnostics_zip(app=None) -> io.BytesIO:
     buffer = io.BytesIO()
+    from ..capabilities import summary, uncovered
+    from ..health import check_health, report
+
+    matrix = {"declarations": summary(), "uncovered": uncovered(app) if app is not None else []}
     scrubbed, removed = _scrubbed_config()
     samples = metrics.history_list()[-60:]  # 最近 60 个内存采样点（约 2 分钟）
+    # 面板自身状态（2.1）：fd / 线程 / 子进程 / RSS / 卡顿 / 库与临时目录体积 + 自检结论。
+    # 排障时这比配置更有用——"跑了一年变慢"通常是句柄或采集器的问题，不是配置写错。
+    health = {**report(), "problems": check_health(record=False), "audit": audit.stats()}
     recent = audit.query(days=7, limit=50)
     readme = (
         "ServerPanel 自诊断包\n"
@@ -106,8 +113,10 @@ def _diagnostics_zip() -> io.BytesIO:
         "  version.json          版本 / 构建 / 平台 / 内核 / 运行模式\n"
         "  config.scrubbed.json  已脱敏的配置（见下）\n"
         "  capabilities.json     本机 CLI 与能力探测结果\n"
+        "  api_matrix.json       端点能力矩阵（模式 / 最低角色）与未声明端点\n"
         "  metrics.json          最近 60 个内存采样点\n"
-        "  audit_recent.json     最近 50 条审计事件\n\n"
+        "  audit_recent.json     最近 50 条审计事件\n"
+        "  health.json           面板自身状态（fd/线程/子进程/RSS/卡顿/体积）与自检结论\n\n"
         "脱敏范围（以下内容**不会**出现在包里）:\n"
         "  - 面板密码哈希（password_hash）与弱口令标记\n"
         "  - 多用户记录中的 password_hash / totp_secret / totp_enabled / recovery_hashes\n"
@@ -122,8 +131,11 @@ def _diagnostics_zip() -> io.BytesIO:
         bundle.writestr("config.scrubbed.json", json.dumps(scrubbed, ensure_ascii=False, indent=2))
         bundle.writestr("capabilities.json",
                         json.dumps(_capabilities(), ensure_ascii=False, indent=2))
+        bundle.writestr("api_matrix.json",
+                        json.dumps(matrix, ensure_ascii=False, indent=2))
         bundle.writestr("metrics.json", json.dumps(samples, ensure_ascii=False, indent=2))
         bundle.writestr("audit_recent.json", json.dumps(recent, ensure_ascii=False, indent=2))
+        bundle.writestr("health.json", json.dumps(health, ensure_ascii=False, indent=2))
         bundle.writestr("README.txt", readme)
     buffer.seek(0)
     return buffer
@@ -132,13 +144,15 @@ def _diagnostics_zip() -> io.BytesIO:
 @router.get("/api/panel/diagnostics")
 async def diagnostics(request: Request, _session: dict = Depends(require_internal)):
     """下载自诊断包（zip，内存生成，不落临时文件）。"""
-    buffer = await asyncio.to_thread(_diagnostics_zip)
+    buffer = await asyncio.to_thread(_diagnostics_zip, request.app)
     stamp = time.strftime("%Y%m%d-%H%M%S")
     audit.record(AuditEvent(action="diagnostics_export", summary="导出自诊断包",
                             source="web", ip=client_ip(request)))
     return StreamingResponse(
         buffer, media_type="application/zip",
-        headers={"Content-Disposition": f'attachment; filename="serverpanel-diag-{stamp}.zip"'},
+        headers={"Content-Disposition": f'attachment; filename="serverpanel-diag-{stamp}.zip"',
+                 # zip 已压缩，跳过 GZipMiddleware（否则白烧 CPU）
+                 "Content-Encoding": "identity"},
     )
 
 

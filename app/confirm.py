@@ -17,7 +17,6 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import re
 import secrets
 import threading
 import time
@@ -36,44 +35,24 @@ _USED: dict[str, int] = {}
 _USED_LOCK = threading.Lock()
 _USED_MAX = 4096
 
-_SERVICE_ACTION_RE = re.compile(r"^/api/services/[^/]+/action$")
-_APP_DELETE_RE = re.compile(r"^/api/panel/apps/[^/]+$")
-# 2.0 M3：容器删除、防火墙放行/拒绝、nginx 重载只在路径上能判定（中间件读不到 body）
-_DOCKER_DELETE_RE = re.compile(r"^/api/panel/infra/docker/containers/[^/]+$")
-_FIREWALL_RE = re.compile(r"^/api/panel/infra/firewall/(?:allow|deny)$")
-
-# 精确匹配的路径 → 动作
-_EXACT_ACTIONS = {
-    ("POST", "/api/system/power"): "power",
-    ("POST", "/api/system/self-update"): "update",
-    ("DELETE", "/api/agent/tokens"): "tokens",
-    ("POST", "/api/panel/config/import"): "config",
-    ("POST", "/api/panel/maintenance/updates/apply"): "update",
-    ("POST", "/api/panel/infra/proxy/reload"): "proxy",
-}
-# 带 id 的路径 → 动作（(正则, 方法, 动作)）
-_PATTERN_ACTIONS = (
-    (_SERVICE_ACTION_RE, "POST", "service"),
-    (_APP_DELETE_RE, "DELETE", "apps"),
-    (_DOCKER_DELETE_RE, "DELETE", "docker"),
-    (_FIREWALL_RE, "POST", "firewall"),
-)
+# 2.1：原来这里还有一份「路径 → 动作」映射（_EXACT_ACTIONS / _PATTERN_ACTIONS）。
+# 它和 auth 的 OPERATOR_FORBIDDEN_PREFIXES、_ADMIN_ONLY_ROUTES、各路由的
+# require_internal 一起，构成"同一端点四处表态"的局面——加一个高危端点要记得
+# 改四个地方，漏一处就是静默裸奔。现在确认动作是能力矩阵里的一个字段
+# （app/capabilities.py 的 Cap.confirm），由下面的 action_for 查表得到。
 
 
 def action_for(method: str, path: str) -> str | None:
     """路径 → 确认动作；返回 None 表示不需要确认。
 
-    ``/api/services/*/action`` 一律要求确认（停止/重启/禁用都可能打断线上服务）。
-    2.0 M3 起，系统更新、容器删除、防火墙写操作、反代重载同样要求确认：
-    这些动作在 URL 上就能判定，不需要（也不能）读请求体。
+    2.1 起确认矩阵并入能力矩阵（``app/capabilities.py`` 的 ``Cap.confirm``）：
+    "要内网模式 / 要哪个角色 / 要不要二次确认"从此是同一份声明。查表比旧实现
+    略宽一点点（例如 firewall 的任意子路径都要求确认）——保守方向，不会漏。
     """
-    action = _EXACT_ACTIONS.get((method, path))
-    if action:
-        return action
-    for pattern, verb, name in _PATTERN_ACTIONS:
-        if method == verb and pattern.match(path):
-            return name
-    return None
+    from .capabilities import resolve
+
+    item = resolve(method, path)
+    return item.confirm if item is not None else None
 
 
 def _binding(session_token: str) -> str:

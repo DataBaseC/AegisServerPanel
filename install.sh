@@ -33,18 +33,29 @@ python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' || {
   exit 1
 }
 
-echo "==> 创建虚拟环境并安装依赖"
+echo "==> 创建虚拟环境并安装依赖（首次约 1-2 分钟，取决于网络）"
 if [[ ! -x "${APP_DIR}/.venv/bin/python" ]]; then
   python3 -m venv "${APP_DIR}/.venv"
 fi
 "${APP_DIR}/.venv/bin/pip" install --quiet --upgrade pip
-PIP_ARGS=(install --quiet -r "${APP_DIR}/requirements.txt")
+PIP_ARGS=(install -r "${APP_DIR}/requirements.txt")
 [[ -f "${APP_DIR}/constraints.txt" ]] && PIP_ARGS+=(-c "${APP_DIR}/constraints.txt")
 if [[ -d "${APP_DIR}/wheels" ]]; then
   PIP_ARGS+=(--no-index --find-links "${APP_DIR}/wheels")
   echo "==> 检测到 wheels/ 目录，使用离线依赖安装"
 fi
-"${APP_DIR}/.venv/bin/pip" "${PIP_ARGS[@]}"
+# 不用 --quiet：首次安装要下载几十 MB，静默几分钟看起来就像卡死了。
+# 失败时给出可执行的下一步——"没网"是首次安装最常见的失败原因，
+# 而 set -e 只会把 pip 的报错留在屏幕上，用户不知道该怎么办。
+if ! "${APP_DIR}/.venv/bin/pip" "${PIP_ARGS[@]}"; then
+  echo "" >&2
+  echo "依赖安装失败。常见原因与下一步：" >&2
+  echo "  1) 服务器访问不了 PyPI —— 换镜像源重试：" >&2
+  echo "     ${APP_DIR}/.venv/bin/pip install -r requirements.txt -c constraints.txt \\" >&2
+  echo "         -i https://pypi.tuna.tsinghua.edu.cn/simple" >&2
+  echo "  2) 有离线包 —— 把 *.whl 放进 ${APP_DIR}/wheels/ 后重跑本脚本（会自动走 --no-index）" >&2
+  exit 1
+fi
 
 echo "==> 执行安装（启动命令 / VERSION / 守护 / 启动 / 健康检查）"
 cd "${APP_DIR}"

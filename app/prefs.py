@@ -130,17 +130,11 @@ def _log_dirs(value: Any) -> list[str]:
     return result
 
 
-def _write_roots(value: Any) -> list[str]:
-    """文件写根白名单（2.0.1 P0）：绝对路径、realpath 规范化，**允许为空列表**。
+def _roots_impl(value: Any, what: str) -> list[str]:
+    """目录白名单的公共实现（2.1 抽出）：绝对路径、realpath 规范化、允许为空。
 
-    语义：operator 角色只允许写入这些根目录之内的路径；默认空 = operator
-    没有任何可写根，文件写操作全被拒（只有 admin 能写）。单密码模式
-    （``config.has_users`` 为 False）下该项不参与判定。
-
-    与 ``security.log_dirs`` 的区别：这里**不**在配置层剔除敏感目录。
-    固定禁区（面板配置目录 / 面板代码根 / 路径中含 ``.ssh`` 或 ``.gnupg``）
-    由 ``file_routes`` 在写盘时对**任何角色**无条件拒绝，改配置也绕不过去，
-    因此没必要在保存时把管理员配的合法根误伤掉。
+    拒绝文件系统根与超过 20 条——根目录进白名单等于把自己的护栏拆掉，
+    文案由调用方给出（"文件写白名单" / "文件读白名单"），避免读根报出写根的错。
     """
     if isinstance(value, str):
         items = [line.strip() for line in value.splitlines() if line.strip()]
@@ -157,12 +151,31 @@ def _write_roots(value: Any) -> list[str]:
         except (OSError, ValueError) as exc:
             raise PrefsError(f"路径不合法：{item}（{exc}）")
         if normalized == os.path.dirname(normalized):  # 文件系统根
-            raise PrefsError("不能把文件系统根目录加入文件写白名单")
+            raise PrefsError(f"不能把文件系统根目录加入{what}")
         if normalized not in result:
             result.append(normalized)
     if len(result) > 20:
-        raise PrefsError("文件写根最多 20 条")
+        raise PrefsError(f"{what}最多 20 条")
     return result
+
+
+def _write_roots(value: Any) -> list[str]:
+    """文件写根白名单（2.0.1 P0）：operator 只允许写入这些根目录之内的路径。
+
+    默认空 = operator 没有任何可写根，文件写操作全被拒（只有 admin 能写）。
+    单密码模式（``config.has_users`` 为 False）下该项不参与判定。
+
+    与 ``security.log_dirs`` 的区别：这里**不**在配置层剔除敏感目录。
+    固定禁区（面板配置目录 / 面板代码根 / 路径中含 ``.ssh`` 或 ``.gnupg``）
+    由 ``file_routes`` 在写盘时对**任何角色**无条件拒绝，改配置也绕不过去，
+    因此没必要在保存时把管理员配的合法根误伤掉。
+    """
+    return _roots_impl(value, "文件写白名单")
+
+
+def _read_roots(value: Any) -> list[str]:
+    """文件读根白名单（2.1 P0）：与写根同构，作用于读/列表/下载/搜索/打包/解压源。"""
+    return _roots_impl(value, "文件读白名单")
 
 
 def _webhook_url(value: Any) -> str:
@@ -233,6 +246,16 @@ FIELDS: dict[str, tuple[Any, Callable[[Any], Any], str, str]] = {
         12, _int_range(1, 168, "小时"), EFFECT_NEW_SESSION,
         "登录会话有效期（滑动续期）；已签发的会话保留原到期时间",
     ),
+    # 绝对有效期（2.1）：滑动续期只能延长到"登录时间 + 这个值"，被盗 cookie
+    # 不能靠每 12 小时用一次永久续命。改完对**新签发**的会话生效。
+    "session.absolute_ttl_hours": (
+        168, _int_range(1, 8760, "小时"), EFFECT_NEW_SESSION,
+        "会话的绝对有效期（从登录算起，滑动续期也不能越过）；默认 7 天",
+    ),
+    "session.max_per_user": (
+        10, _int_range(1, 100, "个"), EFFECT_IMMEDIATE,
+        "同一账号最多保留的并发会话数；超出时踢掉最旧的一个",
+    ),
     "security.max_failures": (
         5, _int_range(3, 20, "次"), EFFECT_IMMEDIATE,
         "同一来源 IP 连续失败多少次后锁定",
@@ -265,6 +288,21 @@ FIELDS: dict[str, tuple[Any, Callable[[Any], Any], str, str]] = {
         [], _write_roots, EFFECT_IMMEDIATE,
         "operator 角色允许写入的根目录前缀（绝对路径列表）；"
         "默认空 = 只有 admin 能写文件；单密码模式下该项无意义",
+    ),
+    # 单次上传的单个文件上限（2.1 P0）：上传曾是唯一没有体积上限的落盘入口，
+    # 一次请求就能把根分区写满。默认 1GiB 与打包/远程拉取的口径保持一致。
+    "files.upload_max_bytes": (
+        1024 ** 3, _int_range(1024 ** 2, 16 * 1024 ** 3, "字节"), EFFECT_IMMEDIATE,
+        "单个上传文件的体积上限（字节）；超过后中断并删除半成品",
+    ),
+    # 文件读根白名单（2.1 P0）：operator / viewer 允许读取的根目录前缀。
+    # 默认空 = 非 admin 一律不能通过文件管理读文件（含列表、下载、搜索、打包）。
+    # 修复前的缺口正好相反：写有 write_roots，读**零约束**——operator 一句
+    # /api/files/read?path=/etc/shadow 就能把 root 文件带走。
+    "files.read_roots": (
+        [], _read_roots, EFFECT_IMMEDIATE,
+        "operator / viewer 角色允许读取的根目录前缀（绝对路径列表）；"
+        "默认空 = 只有 admin 能通过文件管理读文件（列表 / 下载 / 搜索 / 打包）",
     ),
     "notify.webhook_url": (
         "", _webhook_url, EFFECT_IMMEDIATE,
@@ -505,6 +543,12 @@ class Prefs:
 
     def session_ttl_seconds(self) -> int:
         return int(self.get("session.ttl_hours")) * 3600
+
+    def session_absolute_ttl_seconds(self) -> int:
+        return int(self.get("session.absolute_ttl_hours")) * 3600
+
+    def session_max_per_user(self) -> int:
+        return int(self.get("session.max_per_user"))
 
     def max_failures(self) -> int:
         return int(self.get("security.max_failures"))

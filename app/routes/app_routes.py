@@ -9,6 +9,7 @@ import psutil
 from fastapi import APIRouter, Depends, HTTPException
 
 from ..auth import require_internal
+from ..cache import ttl_cache
 from ..metrics import basic_info
 
 router = APIRouter(prefix="/api/apps", tags=["apps"])
@@ -58,9 +59,9 @@ def _port_entry(conn, lan: list[str]) -> dict:
     }
 
 
-@router.get("")
-async def list_apps(_session: dict = Depends(require_internal)):
-    """按进程聚合所有 TCP 监听端口，并给出可点击的访问地址。"""
+@ttl_cache(3.0)
+async def _collect_apps() -> dict:
+    """聚合所有 TCP 监听端口（结果缓存 3 秒，见文件头说明）。"""
     try:
         # net_connections 要遍历 /proc/net/tcp* 并对每个 socket 反查进程 fd，
         # 进程多时单次可达数百毫秒到数秒：绝不能跑在事件循环上
@@ -124,3 +125,22 @@ async def list_apps(_session: dict = Depends(require_internal)):
         "hosts": lan,
         "apps": apps,
     }
+
+
+@router.get("")
+async def list_apps(_session: dict = Depends(require_internal)):
+    """按进程聚合所有 TCP 监听端口，并给出可点击的访问地址。
+
+    取数缓存 3 秒（2.1）：net_connections 要遍历 /proc/net/tcp* 并逐个反查
+    进程 fd，前端 5 秒轮询时没必要每次都重算；点「刷新」时的等待感也来自这里。
+    """
+    return await _collect_apps()
+
+
+def invalidate_apps_cache() -> None:
+    """常驻应用启停后让端口发现缓存立即失效（2.1 审计修复）。
+
+    否则「应用与端口」页最多滞后 3 秒：用户刚在别处启动的服务，回到这一页
+    看起来"没起来"，会重复点一次。
+    """
+    _collect_apps.invalidate()

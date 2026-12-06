@@ -52,6 +52,7 @@ TRUNCATE_LINE = 2000              # 单行日志截断长度，防一条超长�
 MEM_LINES = 2000                  # 内存环形缓冲保留行数
 LOG_MAX_BYTES = 4 * 1024 * 1024   # 日志上限的出厂默认值（实际以「快捷设置」里的 prefs 为准）
 READ_CHUNK = 256 * 1024           # 单次日志读取上限
+MAX_TAIL_BYTES = 16 * 1024 * 1024  # tail 回看窗口上限（5000 行 × 1KB 级日志够用，防误读超大文件）
 
 # 「升级 / 重启不杀托管应用」的交接协议：
 # 重启前由 CLI 写一个带时间戳的标记文件，lifespan 退出时读到它就不结束应用；
@@ -425,12 +426,49 @@ class AppLog:
 
         - ``tail_lines > 0``：返回文件末尾 N 行，``next_offset`` 指向文件末尾；
         - 否则从 ``offset`` 开始读取至多 ``limit`` 字节，``next_offset`` 供下次轮询。
+
+        tail 分支必须**真的读到文件末尾**：旧实现按窗口算出 ``start`` 后仍用
+        ``limit``（默认 64KB）截断读取，窗口大于 limit 时返回的是窗口开头那段，
+        取 ``[-N:]`` 得到既不是末尾、行数也可能不足（实测要 200 行只回 102 行，
+        且 ``truncated`` 看不出来）。这里改为读到末尾，并在行数不足时逐步扩窗。
         """
         size = self.size
-        start = offset
         if tail_lines > 0:
-            start = max(0, size - max(64 * 1024, tail_lines * 512))
-        elif start < 0 or start > size:
+            want = max(1, tail_lines)
+            window = min(MAX_TAIL_BYTES, max(64 * 1024, want * 1024))
+            while True:
+                start = max(0, size - window)
+                try:
+                    with open(self.path, "rb") as fh:
+                        probe = 1 if start > 0 else 0
+                        fh.seek(start - probe)          # 多读 1 字节：它决定起点是否在行首
+                        raw = fh.read(size - start + probe)
+                except OSError:
+                    raw = b""
+                prev_byte = raw[:1] if start > 0 else b""
+                data = raw[1:] if start > 0 else raw
+                rows = data.decode("utf-8", "replace").splitlines()
+                # 只有窗口起点**真的落在行中间**时才丢首行：判据是起点前一个字节
+                # 不是换行。2.1 迭代 E 实测：按"data 首字节不是换行就丢"判断会把
+                # 落在行首的完整一行也丢掉（行宽整齐的日志尤其明显），窗口到
+                # MAX_TAIL_BYTES 上限时无处再扩，用户就稳定少一行。
+                if start > 0 and prev_byte not in (b"\n", b"\r"):
+                    rows = rows[1:]
+                if start == 0 or len(rows) >= want or window >= size or window >= MAX_TAIL_BYTES:
+                    break
+                # 扩窗也不许越过上限：日志被写成单行几十 MB 时，
+                # 无上限扩窗等于把整个文件读进内存（MAX_TAIL_BYTES 的意义就没了）
+                window = min(MAX_TAIL_BYTES, size, window * 4)  # 行比估计的长：扩窗重读
+            return {
+                "content": "\n".join(rows[-want:]),
+                "offset": start,
+                "next_offset": size,
+                "size": size,
+                "truncated": start > 0,
+            }
+
+        start = offset
+        if start < 0 or start > size:
             start = 0  # 文件被轮转/清空：从头开始，避免返回空内容让前端卡住
 
         try:
@@ -440,8 +478,6 @@ class AppLog:
         except OSError:
             data = b""
         text = data.decode("utf-8", "replace")
-        if tail_lines > 0:
-            text = "\n".join(text.splitlines()[-tail_lines:])
         return {
             "content": text,
             "offset": start,
@@ -575,12 +611,35 @@ class Supervisor:
 
     @staticmethod
     def _command_matches(app: dict, argv: list[str]) -> bool:
-        """PID 复用防护：命令行里必须还能看到该应用的命令，才认这个进程是我们拉起的。"""
-        command = str(app.get("command") or "")
+        """PID 复用防护：命令行里必须还能看到该应用的命令，才认这个进程是我们拉起的。
+
+        2.1 审计：原实现用裸子串（``command in joined``），``command="sh"``
+        会命中 ``bash -c ...``、``python`` 会命中 ``python3.12``——接管时把
+        别人的进程认成自己的，后续 stop/kill 就打到错误目标上。这里要求命中
+        落在**参数边界**上（前一个字符是空格、后一个字符是空格或结尾）。
+        """
+        command = str(app.get("command") or "").strip()
+        if not command or not argv:
+            return False
+        # 2.1 迭代 E：两边都按「空白归一化」比较。用户填的命令可能带连续空格或
+        # 制表符（从文档里复制来的很常见），而 argv 拼出来永远是单空格——
+        # 不归一化的话 ``"python3  /app/main.py"`` 永远匹配不上，
+        # 接管失败会清掉 pidfile，下一次 start 就再拉起一份（双实例）。
+        command = " ".join(command.split())
+        joined = " ".join(" ".join(str(part) for part in argv).split())
         if not command:
             return False
-        joined = " ".join(argv)
-        return command in joined or joined.endswith(command)
+        start = 0
+        while True:
+            idx = joined.find(command, start)
+            if idx < 0:
+                return False
+            left_ok = idx == 0 or joined[idx - 1] in " \t"
+            end = idx + len(command)
+            right_ok = end == len(joined) or joined[end] in " \t"
+            if left_ok and right_ok:
+                return True
+            start = idx + 1
 
     def adopt_all(self) -> int:
         """接管上个面板实例拉起的托管进程，返回接管数量。

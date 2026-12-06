@@ -283,12 +283,23 @@ def _login_user(username: str) -> dict | None:
 
 
 async def _password_ok(user: dict | None, body: LoginBody) -> bool:
-    """第一因素校验：多用户按记录比对；单密码/无 admin 记录时回退原密码哈希。
+    """第一因素校验：多用户按记录比对；仅单密码模式回退顶层哈希。
+
+    2.1 修复：多用户模式下**不再**回退 ``password_hash``。此前 admin 账号被
+    禁用或删除后，``_login_user`` 返回 None，这里回退到顶层哈希 —— 而顶层
+    哈希正是 ``set_password`` 写下的同一份密码，于是用 ``username=admin`` +
+    原密码仍能拿到 admin 会话。结果就是：凭据泄露之后无法通过"禁用/删号"
+    收回权限，只能去改配置文件。
+
+    多用户模式的救援通道是**服务器本机** CLI（``serverpanel --set-password``），
+    而不是网页上的一条密码回退——后者把"删号"变成了装饰性的操作。
 
     PBKDF2 是刻意放慢的算法（60 万轮），必须在工作线程里跑。
     """
     if user is not None:
         return await asyncio.to_thread(config.verify_user_password, user, body.password)
+    if config.has_users:
+        return False
     name = (body.username or "").strip()
     if name and name != ROLE_ADMIN:
         return False  # 指定了不存在的用户名：不回退单密码，避免探测

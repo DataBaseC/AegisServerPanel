@@ -12,16 +12,34 @@
  */
 'use strict';
 
-const SHELL_VERSION = 'v2';
+const SHELL_VERSION = 'v7';  // 2.1：SHELL 增加 PWA 图标（v6 加了 core 模块改动）
 const CACHE = `sp-shell-${SHELL_VERSION}`;
-const NETWORK_FIRST = new Set(['/', '/static/app.js', '/static/style.css']);
+const NETWORK_FIRST = new Set(['/', '/static/app.js', '/static/core/live.js',
+                               '/static/core/api.js', '/static/core/table.js',
+                               '/static/style.css']);
 const SHELL = [
   '/',
   '/static/app.js',
+  '/static/core/live.js',
+  '/static/core/api.js',
+  '/static/core/table.js',
   '/static/style.css',
+  '/static/vendor/xterm.js',
+  '/static/vendor/addon-fit.js',
+  '/static/vendor/xterm.css',
   '/static/favicon.svg',
+  '/static/icon-192.png',
+  '/static/icon-512.png',
   '/static/manifest.webmanifest',
 ];
+
+/* 离线兜底：只有**导航请求**才能回落到 index.html。
+ * 对 script/style 回落 HTML 会让浏览器抛 `Unexpected token '<'`（终端组件懒加载
+ * 后更容易撞上），所以非导航请求一律返回网络错误，让调用方走自己的降级分支。 */
+function offlineFallback(request) {
+  if (request.mode === 'navigate') return caches.match('/');
+  return Promise.resolve(Response.error());
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -64,7 +82,7 @@ self.addEventListener('fetch', (event) => {
           put(CACHE, request, response);
           return response;
         })
-        .catch(() => caches.match(request).then((hit) => hit || caches.match('/'))),
+        .catch(() => caches.match(request).then((hit) => hit || offlineFallback(request))),
     );
     return;
   }
@@ -74,8 +92,8 @@ self.addEventListener('fetch', (event) => {
         const refresh = fetch(request)
           .then((response) => { put(CACHE, request, response); return response; })
           .catch(() => null);
-        return hit || refresh || caches.match('/');
+        return hit || refresh || offlineFallback(request);
       })
-      .catch(() => caches.match('/')),
+      .catch(() => offlineFallback(request)),
   );
 });

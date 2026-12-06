@@ -547,14 +547,33 @@ def cmd_status(target_dir: Path) -> int:
         running = pid is not None and _pid_alive(pid)
         print(f"守护进程: {'运行中 (PID %d)' % pid if running else '未运行'}")
     port = int(meta.get("port") or 8787)
-    health = health_check(port, str(meta.get("host") or "127.0.0.1"), tries=2, delay=0.5)
+    host = str(meta.get("host") or "127.0.0.1")
+    health = health_check(port, host, tries=2, delay=0.5)
     if health:
         print(f"健康检查: 正常  version={health.get('version')}  "
               f"initialized={health.get('initialized')}")
+        print(f"监听地址: {host}:{port}")
+        if not health.get("initialized"):
+            # 端口通但没密码 = 用户打不开也登不进，这是最常见的"装完不会用"
+            print("提示: 面板还没设置密码 —— 用浏览器打开后按页面提示初始化")
     else:
-        print(f"健康检查: 无响应（端口 {port}）")
+        print(f"健康检查: 无响应（{host}:{port}）")
+        print("下一步:")
+        if _systemd_available():
+            print("  systemctl status serverpanel      # 服务状态")
+            print("  journalctl -u serverpanel -n 50   # 最近日志")
+        else:
+            print(f"  {target_dir / 'run.sh'}          # 前台启动，日志直接打在屏幕上")
+        print(f"  配置文件: {config.path}")
     if stamp:
         print(f"版本标记: {stamp}")
+    # 模式是安全相关的"钱包状态"：内网 = 完全控制。用户跑 --status
+    # 往往就是想确认"我现在是不是开着内网模式"
+    from .config import MODE_LABELS
+    mode = config.mode
+    print(f"运行模式: {MODE_LABELS.get(mode, mode)}")
+    if config.has_users:
+        print(f"多用户:   已启用（{len(config.users)} 个账号）")
     return 0
 
 
@@ -952,7 +971,7 @@ def _guard_dirty(target_dir: Path, force: bool) -> str | None:
     stash = _git(target_dir, "stash", "push", "-u", "-m", "serverpanel update autostash")
     if stash.returncode != 0:
         return f"stash 失败: {stash.stderr.strip()}"
-    print("本地改动已自动 stash")
+    print("本地改动已自动 stash（升级后如需恢复：git stash list → git stash pop）")
     return None
 
 

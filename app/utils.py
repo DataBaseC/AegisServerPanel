@@ -65,3 +65,60 @@ def log_dir_reason(path: str) -> str | None:
         if real == os.path.realpath(probe):
             return f"不能把系统关键目录加入日志白名单：{probe}"
     return None
+
+
+def work_tmp_dir(config_path: str) -> str:
+    """进程级临时目录的选址：优先数据盘，避免 /tmp 是 tmpfs 时吃内存。
+
+    ``SERVERPANEL_TMP`` 可显式覆盖（容器里把它指到挂载卷即可）。
+    """
+    override = os.environ.get("SERVERPANEL_TMP")
+    if override:
+        return override
+    root_base = "/var/lib/serverpanel"
+    try:
+        if os.geteuid() == 0 or os.access(root_base, os.W_OK):
+            return os.path.join(root_base, "tmp")
+    except AttributeError:  # pragma: no cover - 非 POSIX
+        pass
+    return os.path.join(os.path.dirname(os.path.abspath(config_path)), "tmp")
+
+
+def ensure_workdir(config_path: str, max_age_seconds: int = 24 * 3600) -> str:
+    """把 ``tempfile`` 的默认目录挪到数据盘，并清掉上次进程被杀留下的残留。
+
+    为什么不是小事：Starlette 解析 multipart 时会把超过 1MB 的上传落到
+    ``tempfile``；容器 / 云镜像的 ``/tmp`` 常常是 tmpfs（内存）。一次 2GB 的
+    上传先在内存盘落一份、再写到目标盘，直接把内存打满并被 OOM-kill——
+    而被杀掉的恰恰是面板自己。挪到数据盘后，最坏结果是 ENOSPC（有明确报错），
+    而不是整机失稳。
+
+    失败时保持系统默认目录并如实返回——不因为临时目录建不出来就拒绝启动。
+    """
+    import shutil
+    import tempfile
+    import time
+
+    base = work_tmp_dir(config_path)
+    try:
+        os.makedirs(base, mode=0o700, exist_ok=True)
+    except OSError:
+        return tempfile.gettempdir()
+    tempfile.tempdir = base
+
+    cutoff = time.time() - max_age_seconds
+    try:
+        for name in os.listdir(base):
+            path = os.path.join(base, name)
+            try:
+                if os.path.getmtime(path) >= cutoff:
+                    continue
+                if os.path.isdir(path) and not os.path.islink(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return base

@@ -65,9 +65,12 @@ class AlertManager:
                 if now < self._silent_until.get(key, 0):
                     continue
                 self._silent_until[key] = now + silence
+                # 报「实际持续了多久」而不是固定的 hold：静默期过后再次触发时
+                # 指标往往已经高位运行几十分钟，写死"已持续 60 秒"会让人误判
+                # 严重程度（2.1 迭代 F）。
                 messages.append(
                     f"{label} {value}{unit}，超过阈值 {limit}{unit}"
-                    f"（已持续 {int(hold)} 秒）"
+                    f"（已持续 {int(now - first)} 秒）"
                 )
         return messages
 

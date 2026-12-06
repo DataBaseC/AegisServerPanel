@@ -13,6 +13,9 @@ from pydantic import BaseModel
 from ..audit import AuditEvent, audit
 from ..auth import ROLE_ADMIN, client_ip, require_auth, require_internal
 from ..config import MODE_INTERNAL, config
+from ..prefs import prefs
+from ..processes import process_row
+from ..snapshot import snapshots
 
 router = APIRouter(prefix="/api/processes", tags=["processes"], dependencies=[Depends(require_auth)])
 
@@ -45,58 +48,36 @@ def _guard_pid(pid: int) -> None:
         raise HTTPException(400, f"拒绝操作面板自身与关键系统进程（PID {pid}）")
 
 
-def _process_row(proc: psutil.Process) -> dict:
-    with proc.oneshot():
-        mem = proc.memory_info()
-        try:
-            create_time = int(proc.create_time())
-        except (psutil.Error, OSError):
-            create_time = 0
-        return {
-            "pid": proc.pid,
-            "ppid": proc.ppid(),
-            "name": proc.name(),
-            "user": proc.username(),
-            "status": proc.status(),
-            "cpu": round(proc.cpu_percent(interval=None), 1),
-            "mem": round(proc.memory_percent(), 2),
-            "rss": mem.rss,
-            "vms": mem.vms,
-            "threads": proc.num_threads(),
-            "nice": proc.nice(),
-            "create_time": create_time,
-            "cmdline": " ".join(proc.cmdline()) or proc.name(),
-        }
-
-
 @router.get("")
 async def list_processes(sort: str = "cpu", limit: int = 60, q: str = "", user: str = ""):
-    def _collect() -> list[dict]:
-        # 先触发一次 cpu_percent 采样，稍后读取才有效
-        for proc in psutil.process_iter():
-            try:
-                proc.cpu_percent(interval=None)
-            except (psutil.Error, OSError):
-                continue
+    """进程列表：读后台快照 + 纯内存过滤/排序（采集与查询分离，2.1）。
 
-        rows = []
-        for proc in psutil.process_iter():
-            try:
-                row = _process_row(proc)
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-            if q and q.lower() not in row["cmdline"].lower() and q.lower() not in row["name"].lower():
-                continue
-            if user and row["user"] != user:
-                continue
-            rows.append(row)
-        return rows
+    此前每个请求都要两轮 ``process_iter``（第一轮建 CPU 基线、第二轮取字段），
+    5-6 秒轮询一次、多标签页就是多倍开销，PRoot 上单次可达秒级。现在采集在
+    后台按周期跑，这里只做过滤、排序、截断。
+    """
+    got = snapshots.processes()
+    if got is None:
+        raise HTTPException(503, "进程快照尚未就绪，请稍后刷新")
+    rows, age = got
 
-    # 全进程表两轮扫描 + 逐进程读 /proc，量大且不可预期，放线程池跑
-    rows = await asyncio.to_thread(_collect)
+    needle = (q or "").lower()
+    selected = [
+        row for row in rows
+        if (not needle or needle in row["cmdline"].lower() or needle in row["name"].lower())
+        and (not user or row["user"] == user)
+    ]
     key = {"cpu": "cpu", "mem": "mem", "rss": "rss", "pid": "pid", "name": "name"}.get(sort, "cpu")
-    rows.sort(key=lambda r: r[key], reverse=(key not in ("pid", "name")))
-    return {"total": len(rows), "processes": rows[: max(1, min(limit, 500))]}
+    selected.sort(key=lambda r: r[key], reverse=(key not in ("pid", "name")))
+    return {
+        "total": len(selected),
+        "processes": selected[: max(1, min(limit, 500))],
+        # 进程快照每 2 个采样周期刷新；超过 12 秒未更新说明采集器卡住了
+        # 进程快照每 2 个采样周期采集（正常 4s / 低功耗 20s），阈值要跟着放宽，
+        # 否则低功耗模式下进程页会长期显示"数据可能过期"（2.1 审计修复）。
+        "stale": age > (60.0 if prefs.get("power.save_mode") else 12.0),
+        "age": round(age, 1),
+    }
 
 
 @router.get("/{pid}")
@@ -104,7 +85,7 @@ async def process_detail(pid: int, session: dict = Depends(require_auth)):
     def _detail() -> dict:
         try:
             proc = psutil.Process(pid)
-            detail = _process_row(proc)
+            detail = process_row(proc)
             try:
                 detail["cwd"] = proc.cwd()
             except (psutil.Error, OSError):

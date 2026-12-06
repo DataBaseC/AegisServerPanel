@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 import signal
+import threading
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, WebSocket
@@ -227,6 +228,34 @@ async def _receive_with_idle(websocket: WebSocket, idle_seconds: int):
         return None
 
 
+# 终端并发上限（2.1 迭代 C）：每个会话是一个真正的 root PTY（进程 + fd + 内存），
+# 脚本循环重连就能把机器拖垮（fd 耗尽、内存上涨），而面板本身不会报错——
+# 只会越来越慢。超限直接拒绝（1013 = Try Again Later），让客户端走重连退避。
+MAX_TERMINALS = 10
+_active_terminals = 0
+_terminals_lock = threading.Lock()
+
+
+def _acquire_terminal() -> bool:
+    global _active_terminals
+    with _terminals_lock:
+        if _active_terminals >= MAX_TERMINALS:
+            return False
+        _active_terminals += 1
+        return True
+
+
+def _release_terminal() -> None:
+    global _active_terminals
+    with _terminals_lock:
+        _active_terminals = max(0, _active_terminals - 1)
+
+
+def terminal_stats() -> dict:
+    """终端占用情况（自检用）：当前数与上限。"""
+    return {"active": _active_terminals, "max": MAX_TERMINALS}
+
+
 @router.websocket("/api/terminal/ws")
 async def terminal_socket(websocket: WebSocket):
     if not HAS_PTY:
@@ -234,6 +263,18 @@ async def terminal_socket(websocket: WebSocket):
         await websocket.send_text("\x1b[31m当前平台不支持 PTY 终端\x1b[0m")
         await websocket.close(code=1011)
         return
+    # 闸门放在鉴权之前：未 accept 就 close，客户端只会看到握手失败，
+    # 不会留下半个 PTY；名额用 finally 归还，任何异常路径都不泄漏。
+    if not _acquire_terminal():
+        await websocket.close(code=1013)
+        return
+    try:
+        await _terminal_session(websocket)
+    finally:
+        _release_terminal()
+
+
+async def _terminal_session(websocket: WebSocket):
     # 2.1.0：WS 不走 HTTP 中间件，RBAC 必须在这里显式做——终端 = root shell，仅 admin。
     if not await authenticate_ws(websocket, internal_only=True, min_role=ROLE_ADMIN):
         return

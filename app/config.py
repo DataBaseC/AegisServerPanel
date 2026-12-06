@@ -82,10 +82,10 @@ def _validate_password_strength(password: str) -> None:
         raise ValueError("这是常见的弱口令，请换一个")
     # 单一字符重复（aaaaaaaaaaaa）或顺序键盘行（qwertyuiop…）
     if len(set(lowered)) <= 3:
-        raise ValueError("密码字符种类太少")
+        raise ValueError("密码字符种类太少（至少要有 4 种不同字符，别用 aaaa1111 这类）")
     for row in ("qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890"):
         if row[:6] in lowered or row[::-1][:6] in lowered:
-            raise ValueError("密码包含连续键盘序列，请换一个")
+            raise ValueError("密码包含连续键盘序列（如 123456、qwerty），请换一个")
 
 
 # 运行模式：公网模式只读监控，内网模式解锁全部控制能力。

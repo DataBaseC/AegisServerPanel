@@ -37,7 +37,12 @@ MANIFEST_NAME = MANIFEST.name
 SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
              "node_modules", ".venv", "venv", ".idea", ".vscode"}
 SKIP_NAMES = {"VERSION", "update.lock", ".supervisor.pid", ".supervisor.lock",
-              "config.json", ".env", ".DS_Store"}
+              "config.json", ".env", ".DS_Store",
+              # 2.1：本地跑过 pytest --cov 会留下 .coverage，若在**无 git 元数据**的
+              # 目录（tar 解包/离线包）里生成清单，它就会被收进去——之后升级校验
+              # 必然"哈希不符/文件缺失"并回滚。测试产物一律不入清单。
+              ".coverage"}
+SKIP_PREFIXES = (".coverage.",)
 SKIP_SUFFIXES = (".pyc", ".pyo", ".log", ".log.1")
 
 
@@ -89,7 +94,8 @@ def _walk_tree() -> dict[str, bytes]:
     for dirpath, dirnames, filenames in os.walk(ROOT):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for name in sorted(filenames):
-            if name in SKIP_NAMES or name == MANIFEST_NAME:
+            if (name in SKIP_NAMES or name.startswith(SKIP_PREFIXES)
+                    or name == MANIFEST_NAME):
                 continue
             if name.endswith(SKIP_SUFFIXES):
                 continue

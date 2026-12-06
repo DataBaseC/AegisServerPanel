@@ -255,7 +255,7 @@ def test_diagnostics_zip_is_scrubbed(admin):
     with zipfile.ZipFile(io.BytesIO(res.content)) as bundle:
         names = set(bundle.namelist())
         assert {"version.json", "config.scrubbed.json", "capabilities.json",
-                "metrics.json", "audit_recent.json", "README.txt"} <= names
+                "metrics.json", "audit_recent.json", "health.json", "README.txt"} <= names
         version = json.loads(bundle.read("version.json"))
         assert version["version"] and "mode" in version
         scrubbed = bundle.read("config.scrubbed.json").decode("utf-8")
@@ -266,6 +266,10 @@ def test_diagnostics_zip_is_scrubbed(admin):
         # 用户仍然保留（便于排障），但凭据字段已被剔除
         assert payload["users"] and all("password_hash" not in u for u in payload["users"])
         assert "agent_tokens" not in payload
+        # 面板自身状态：排障时"句柄/采集器"比配置更关键
+        health = json.loads(bundle.read("health.json"))
+        assert "problems" in health and isinstance(health["problems"], list)
+        assert "fds" in health["process"] and "loop" in health
         readme = bundle.read("README.txt").decode("utf-8")
         assert "脱敏" in readme
 

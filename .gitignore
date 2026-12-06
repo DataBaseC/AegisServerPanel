@@ -31,3 +31,10 @@ update.lock
 # 部署版本标记（/healthz 的 build 字段读它；每次部署本机重写，
 # 不进版本库，否则 `serverpanel --update` 会因为"仓库有本地改动"被挡住）
 VERSION
+
+# 测试与静态检查产物（2.1：本地跑 pytest/ruff/coverage 会生成）
+.pytest_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/

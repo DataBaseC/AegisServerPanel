@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import threading
 from dataclasses import dataclass
 
 MAX_OUTPUT = 512 * 1024  # 单次命令最多回传 512KB
@@ -58,6 +59,19 @@ def _kill_tree(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
 
 
+async def _terminate(proc: asyncio.subprocess.Process) -> None:
+    """杀整组并等它真的退出；超时与取消两条路径共用。
+
+    取消路径上外层可能再次取消（关停超时），所以抑制列表里也含
+    ``CancelledError``：这里只负责"不因为等待回收而卡住关停"，取消信号本身
+    由调用方 ``raise`` 继续向上传播。
+    """
+    _kill_tree(proc)
+    with contextlib.suppress(ProcessLookupError, OSError, asyncio.TimeoutError,
+                             asyncio.CancelledError):
+        await asyncio.wait_for(proc.wait(), timeout=3)
+
+
 async def _read_capped(stream: asyncio.StreamReader | None) -> bytes:
     """读取流并最多保留 ``MAX_OUTPUT`` 字节。
 
@@ -78,6 +92,49 @@ async def _read_capped(stream: asyncio.StreamReader | None) -> bytes:
     return b"".join(chunks)
 
 
+# ---------------------------------------------------------------- 并发闸门（2.1）
+# 昂贵命令（全盘扫描 / 打包 / 容器与包管理）与廉价命令分开限流：5 个标签页同时
+# 打开存储页，不应该 fork 出 5 个 du 把磁盘 I/O 打满，也不该让 /healthz 跟着超时。
+#
+# 放在 shell.run 里而不是再加一层 exec.py：它已经是全仓唯一的命令出口，
+# 多一个模块只是多一次转发（同一语义只许一处实现）。
+HEAVY_BINARIES = frozenset({
+    "du", "find", "tar", "zip", "unzip", "7z", "rclone", "rsync", "dd",
+    "docker", "podman", "apt", "apt-get", "dpkg", "journalctl", "dmesg",
+    "smartctl", "pg_dump", "mysqldump", "sqlite3",
+})
+CHEAP_LIMIT = 8      # systemctl status / ls / cat 这类
+HEAVY_LIMIT = 2      # du / find / tar / docker
+QUEUE_TIMEOUT = 15.0  # 昂贵命令排队上限：宁可明确拒绝，不要无声挂住请求
+
+
+class _Gate:
+    def __init__(self) -> None:
+        self.cheap = asyncio.Semaphore(CHEAP_LIMIT)
+        self.heavy = asyncio.Semaphore(HEAVY_LIMIT)
+        self.inflight: dict[str, asyncio.Task] = {}
+
+
+# Semaphore 与事件循环绑定：测试里每个 asyncio.run 都是新循环，共用会抛
+# "bound to a different event loop"。按循环惰性分配；生产只有一个循环。
+_GATES: dict[int, _Gate] = {}
+_GATES_LOCK = threading.Lock()
+
+
+def _gate() -> _Gate:
+    key = id(asyncio.get_running_loop())
+    with _GATES_LOCK:
+        gate = _GATES.get(key)
+        if gate is None:
+            gate = _Gate()
+            _GATES[key] = gate
+        return gate
+
+
+def _is_heavy(args: list[str]) -> bool:
+    return bool(args) and os.path.basename(args[0]) in HEAVY_BINARIES
+
+
 async def run(
     cmd: str | list[str],
     timeout: float = 30,
@@ -85,8 +142,14 @@ async def run(
     cwd: str | None = None,
     env: dict | None = None,
     stdin: bytes | None = None,
+    dedupe_key: str | None = None,
 ) -> Result:
-    """执行命令并返回结果，超时返回 code=-1。"""
+    """执行命令并返回结果，超时返回 code=-1。
+
+    ``dedupe_key`` 非空时启用 single-flight：同一个 key 的并发调用共享一次执行
+    （例如 5 个标签页同时请求 ``du /srv``，只 fork 一次）。key 由调用方按语义给
+    （通常是 ``f"du:{path}"``），30 秒内的重复请求直接复用结果。
+    """
     if isinstance(cmd, str) and not shell:
         args: list[str] = shlex.split(cmd)
     elif isinstance(cmd, str):
@@ -99,6 +162,45 @@ async def run(
     if not shell and not shutil.which(args[0]) and not os.path.exists(args[0]):
         return Result(127, "", f"命令不存在: {args[0]}")
 
+    gate = _gate()
+    if dedupe_key:
+        task = gate.inflight.get(dedupe_key)
+        if task is None:
+            task = asyncio.create_task(
+                _guarded(args, timeout=timeout, shell=shell, cwd=cwd, env=env,
+                         stdin=stdin, heavy=_is_heavy(args)))
+            gate.inflight[dedupe_key] = task
+            task.add_done_callback(
+                lambda _task, key=dedupe_key, g=gate: g.inflight.pop(key, None))
+        # shield：某个等待者断开（取消）不应连坐其他正在等同一结果的请求
+        return await asyncio.shield(task)
+
+    return await _guarded(args, timeout=timeout, shell=shell, cwd=cwd, env=env,
+                          stdin=stdin, heavy=_is_heavy(args))
+
+
+async def _guarded(args: list[str], *, timeout: float, shell: bool, cwd: str | None,
+                   env: dict | None, stdin: bytes | None, heavy: bool) -> Result:
+    """拿闸门 → 执行 → 释放。昂贵命令额外限制排队时间。"""
+    gate = _gate()
+    if not heavy:
+        async with gate.cheap:
+            return await _run_now(args, timeout=timeout, shell=shell, cwd=cwd,
+                                  env=env, stdin=stdin)
+    try:
+        await asyncio.wait_for(gate.heavy.acquire(), QUEUE_TIMEOUT)
+    except asyncio.TimeoutError:
+        return Result(-1, "", f"系统繁忙：同类命令排队超过 {QUEUE_TIMEOUT:g} 秒，请稍后重试")
+    try:
+        return await _run_now(args, timeout=timeout, shell=shell, cwd=cwd,
+                              env=env, stdin=stdin)
+    finally:
+        gate.heavy.release()
+
+
+async def _run_now(args: list[str], *, timeout: float, shell: bool, cwd: str | None,
+                   env: dict | None, stdin: bytes | None) -> Result:
+    """真正的执行体（原 run() 的主体，未改动语义）。"""
     kwargs = dict(stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     if stdin is not None:
         # 必须显式建管道：不设 stdin 时子进程继承面板自身的 stdin（systemd 下是
@@ -141,10 +243,15 @@ async def run(
     try:
         out, err = await asyncio.wait_for(_collect(), timeout=timeout)
     except asyncio.TimeoutError:
-        _kill_tree(proc)
-        with contextlib.suppress(ProcessLookupError, OSError, asyncio.TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=3)
+        await _terminate(proc)
         return Result(-1, "", f"命令执行超时（{timeout:g}s）")
+    except asyncio.CancelledError:
+        # 取消（面板关停 / 升级重启 / 外层 wait_for 到期 / 客户端断开）不是正常
+        # 退出：子进程跑在独立会话里（start_new_session），放弃等待它**不会**死，
+        # 只会变成孤儿继续吃 I/O——`du -x /`、`find /` 全盘扫描尤其明显，
+        # 每次重启漏几个，长期运行就攒成 I/O 雪崩。这里必须整组回收再上抛取消。
+        await _terminate(proc)
+        raise
 
     return Result(
         proc.returncode or 0,

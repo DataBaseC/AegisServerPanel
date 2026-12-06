@@ -133,20 +133,6 @@ def main():
         st, d = call("POST", "/api/auth/setup", {"password": "another-pass-456"})
         check("4. 重复 setup 被拒（防抢注）", st == 400, f"status={st}")
 
-        # dirsize：空子目录场景（原 bug：entries 为空时 IndexError 500）
-        os.makedirs(f"{FILES}/empty-dir", exist_ok=True)
-        st, d = call("GET", "/api/storage/dirsize?path=" + f"{FILES}/empty-dir")
-        check("5. dirsize 空目录不再 500（total=目录自身占用）", st == 200 and isinstance(d.get("total"), int),
-              f"status={st} total={d.get('total')}")
-
-        # dirsize：有子项时 total 应为目录总占用（原来恒为 None）
-        os.makedirs(f"{FILES}/data/sub", exist_ok=True)
-        with open(f"{FILES}/data/sub/f.bin", "wb") as fh:
-            fh.write(b"x" * 4096)
-        st, d = call("GET", "/api/storage/dirsize?path=" + f"{FILES}/data")
-        check("6. dirsize total 有值（du 自身行）", st == 200 and isinstance(d.get("total"), int) and d["total"] >= 4096,
-              f"status={st} total={d.get('total')}")
-
         # 公网模式：进程详情不得泄露 environ（这里的 pid 是本脚本进程，公网模式下
         # 面板对**任何**进程都不应返回 environ，所以这个 pid 足够用）
         st, d = call("GET", f"/api/processes/{os.getpid()}")
@@ -181,6 +167,23 @@ def main():
         check("9. 同秒等长改写仍能热加载（指纹修复）",
               st == 200 and d.get("mode") == "internal",
               f"mode={d.get('mode')} sizes={size1}/{size2}/{os.path.getsize(cfg)}")
+
+        # dirsize 两条放在内网模式之后（2.1 审计：它会对任意路径跑 du 并回显子项名，
+        # 与 files/list 同级，已收紧为 require_internal；公网模式返回 403 是预期）
+        # dirsize：空子目录场景（原 bug：entries 为空时 IndexError 500）
+        os.makedirs(f"{FILES}/empty-dir", exist_ok=True)
+        st, d = call("GET", "/api/storage/dirsize?path=" + f"{FILES}/empty-dir")
+        check("5. dirsize 空目录不再 500（total=目录自身占用）", st == 200 and isinstance(d.get("total"), int),
+              f"status={st} total={d.get('total')}")
+
+        # dirsize：有子项时 total 应为目录总占用（原来恒为 None）
+        os.makedirs(f"{FILES}/data/sub", exist_ok=True)
+        with open(f"{FILES}/data/sub/f.bin", "wb") as fh:
+            fh.write(b"x" * 4096)
+        st, d = call("GET", "/api/storage/dirsize?path=" + f"{FILES}/data")
+        check("6. dirsize total 有值（du 自身行）", st == 200 and isinstance(d.get("total"), int) and d["total"] >= 4096,
+              f"status={st} total={d.get('total')}")
+
 
         # 内网：files/read 的 max_bytes 超大参数必须被钳制。
         # 这一条是**真的**在测钳制：没有钳制时 max_bytes=1e12 会让 size>max_bytes 不成立，
@@ -283,7 +286,7 @@ def main():
 
     failed = [r for r in results if not r[1]]
     print(f"\n=== 冒烟结果：{len(results) - len(failed)}/{len(results)} 通过 ===")
-    for name, ok, detail in failed:
+    for name, _ok, detail in failed:
         print(f"  FAIL: {name}  {detail}")
     sys.exit(1 if failed else 0)
 

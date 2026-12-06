@@ -14,7 +14,7 @@ jobs:
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       # 升级链路会用这份清单做完整性校验（2.0 M1），提交前必须与工作树一致。
       # dependabot 会改 requirements.txt / constraints.txt / ci.yml，但它不知道要
@@ -42,10 +42,22 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt -c constraints.txt pytest==9.1.1 httpx==0.28.1
 
+      # 静态检查（2.1 迭代 E）：F 类是运行期 NameError / 死代码的前兆，冷路径
+      # （异常分支、CLI 子命令）测试覆盖率再高也可能漏掉。只开 F，不开 E/B：
+      # FastAPI 惯用的 ``param: X = Depends(...)`` 会被 B008 全量误报。
+      - name: 静态检查（ruff F）
+        run: |
+          pip install ruff==0.17.6
+          ruff check --select F --output-format concise app scripts tests
+
       # 失败时把 FAILED 行以 ::error:: 注解的形式抛出来：Actions 的原始日志对未登录用户
       # 不可见，注解是唯一能匿名读到的部分（否则只能让人登录截图才能定位）。
       - name: 单元测试
         shell: bash
+        env:
+          # 能力矩阵硬门（2.1）：新端点漏声明时不是"告警"而是**启动即失败**。
+          # 测试里 test_every_route_has_declaration 已经直接断言，这里是双保险。
+          SERVERPANEL_STRICT_CAPABILITIES: "1"
         run: |
           set +e
           python -m pytest -q -ra --tb=short 2>&1 | tee pytest.log
@@ -57,8 +69,16 @@ jobs:
           fi
           exit "$status"
 
-      - name: 前端语法检查
-        run: node --check static/app.js
+      # 前端行为测试（2.1）：api 的超时/401/并发合并、table 的键控渲染与
+      # 窄屏列、topbar 的键控更新都在 tests/js 下用最小假 DOM 跑，
+      # 只做 node --check 会漏掉这些"改回去也不报错"的回归。
+      - name: 前端语法检查与行为测试
+        run: |
+          node --check static/app.js
+          for f in tests/js/*.test.js; do
+            echo "--- $f"
+            node "$f"
+          done
 
   audit:
     # 依赖漏洞扫描（2.0 M1 / P1-9）：pip-audit 只在 CI 里跑，不进运行时依赖
@@ -70,7 +90,7 @@ jobs:
       - name: 安装 Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
 
       - name: 依赖漏洞扫描
         run: |

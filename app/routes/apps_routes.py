@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from ..apps import AppError, a_name, normalize_definition, probe, supervisor
 from ..audit import AuditEvent, audit
 from ..auth import require_internal
+from .app_routes import invalidate_apps_cache
 
 router = APIRouter(prefix="/api/panel/apps", tags=["panel-apps"])
 
@@ -146,6 +147,7 @@ async def delete_app(app_id: str, _session: dict = Depends(require_internal)):
     with contextlib.suppress(Exception):
         supervisor.runtimes.pop(app_id, None)
     record_audit("delete", app_id, a_name(app))
+    invalidate_apps_cache()  # 端口可能随之消失（2.1 审计）
     return {"ok": True, "message": f"已删除 {a_name(app)}"}
 
 
@@ -157,6 +159,7 @@ async def start_app(app_id: str, _session: dict = Depends(require_internal)):
     except AppError as exc:
         raise HTTPException(400, str(exc))
     record_audit("start", app_id, a_name(app))
+    invalidate_apps_cache()  # 新监听端口要立刻可见（2.1 审计）
     return {"ok": True, "app": result,
             "message": f"{a_name(app)} 已启动（PID {result['runtime']['pid']}）"}
 
@@ -169,6 +172,7 @@ async def stop_app(app_id: str, _session: dict = Depends(require_internal)):
     except AppError as exc:
         raise HTTPException(400, str(exc))
     record_audit("stop", app_id, a_name(app))
+    invalidate_apps_cache()
     return {"ok": True, "app": result, "message": f"{a_name(app)} 已停止"}
 
 
@@ -180,6 +184,7 @@ async def restart_app(app_id: str, _session: dict = Depends(require_internal)):
     except AppError as exc:
         raise HTTPException(400, str(exc))
     record_audit("restart", app_id, a_name(app))
+    invalidate_apps_cache()
     return {"ok": True, "app": result, "message": f"{a_name(app)} 已重启"}
 
 

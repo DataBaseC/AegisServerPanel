@@ -104,6 +104,20 @@ class _DrainMarker:
 class AuditLog:
     """JSONL 审计日志：后台线程落盘 + 内存速览 + 按日期查询。"""
 
+    @property
+    def directory(self) -> Path:
+        """审计文件所在目录（保留策略/诊断用；不暴露内部可变状态）。"""
+        return self._dir
+
+    def stats(self) -> dict:
+        """审计通道健康度（2.1）：积压与丢弃数。
+
+        "审计写不进去"本身是安全事件——丢一条就可能丢一次越权操作记录。
+        它不能只活在内部计数器里，要能被自检/诊断包读到。
+        """
+        return {"queued": self._queue.qsize(), "capacity": self._queue.maxsize,
+                "dropped": self.dropped}
+
     def __init__(self, directory: Path | None = None) -> None:
         self._dir = Path(directory) if directory else self._default_dir()
         # 有界队列：磁盘卡住/写满时落盘线程会变慢，无界队列会把内存吃光。

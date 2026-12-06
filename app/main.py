@@ -9,6 +9,7 @@ import logging
 import os
 import socket
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from . import __version__, confirm
 from .alerts import alerts as alert_manager
@@ -23,10 +25,14 @@ from .apps import consume_survive, supervisor
 from .audit import audit
 from .auth import extract_token, request_denial, require_auth
 from .config import MODE_INTERNAL, MODE_LABELS, MODE_PUBLIC, config
+from .health import lag_monitor, watchdog
 from .metrics import metrics
 from .metrics_store import store as metrics_store
 from .notify import notify
 from .prefs import prefs
+from .processes import collect_process_rows
+from .retention import run as run_retention
+from .snapshot import snapshots
 from .routes import (
     agent_routes,
     app_routes,
@@ -63,13 +69,29 @@ async def _sampler() -> None:
     """
     last_error: tuple[str, float] | None = None
     next_audit_cleanup = 0.0
+    tick = 0
     while True:
+        tick += 1
         try:
             now = asyncio.get_running_loop().time()
             if now >= next_audit_cleanup:
                 await asyncio.to_thread(audit.cleanup_old)
+                # 保留策略（2.1 迭代 C）：审计总量 / 回收站 / 临时目录 / 录制。
+                # 单项失败在内部隔离，不会中断采样循环。
+                report = await asyncio.to_thread(run_retention)
+                logger.debug("保留策略: %s", report)
                 next_audit_cleanup = now + 6 * 3600
             snapshot = await asyncio.to_thread(metrics.sample, True)
+            # 采集与查询分离（2.1）：快照由这里发布，HTTP 只读，不再自己采样
+            snapshots.publish_metrics(snapshot)
+            # 进程表要两轮 /proc 扫描，降频到每 2 个采样周期（约 4s）；
+            # 单独 try：进程采集失败不能影响指标与告警
+            if tick % 2 == 1:
+                try:
+                    snapshots.publish_processes(
+                        await asyncio.to_thread(collect_process_rows))
+                except Exception as exc:
+                    logger.debug("进程快照采集失败: %r", exc)
             for text in alert_manager.evaluate(snapshot):
                 # 通知是阻塞 HTTP，必须下线程池（notify 内部失败只记审计）
                 await asyncio.to_thread(notify, "alert", text)
@@ -83,6 +105,28 @@ async def _sampler() -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: FastAPI):
+    # 单实例保护（2.1）：会话/限流计数/配置都在进程内存，多实例会互相覆盖。
+    # 放在最前：`uvicorn app.main:app` 与 `--workers N` 都经过这里，拿不到锁就拒启。
+    from .instance import acquire as _acquire_instance, lock_path_for as _lock_path
+
+    _acquire_instance(_lock_path(config.path))
+    # 能力矩阵自检（2.1 M1）：新端点忘了在 app/capabilities.py 声明时，这里点名。
+    # 默认只告警（不打断现网启动）；CI 与发布前设 SERVERPANEL_STRICT_CAPABILITIES=1，
+    # 有未声明端点就拒绝启动——"漏登记"从此是硬错误，而不是等出事才发现。
+    from .capabilities import uncovered as _uncovered
+
+    missing = _uncovered(app)
+    if missing:
+        logger.warning("能力矩阵缺少端点声明（%d 个）：%s", len(missing), ", ".join(missing))
+        if os.environ.get("SERVERPANEL_STRICT_CAPABILITIES"):
+            raise RuntimeError("能力矩阵缺少端点声明：" + ", ".join(missing))
+    # 部署健壮性（2.1 审计）：正式入口 main() 已把 tempfile 迁到数据盘，但容器里
+    # 常见 `uvicorn app.main:app` 直接启动，绕过 main()。这里补一次（幂等）。
+    # 测试进程跳过：pytest 的 tmp_path 基于 tempfile，迁移会让一批用例路径语义变形。
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        from .utils import ensure_workdir
+
+        logger.info("临时目录: %s", ensure_workdir(config.path))
     # 幂等：同一进程多次进出 lifespan（测试/嵌入）时恢复审计落盘线程
     audit.start()
     # 清扫历史遗留的下载打包临时目录（进程上次被杀时的残留）
@@ -90,13 +134,26 @@ async def lifespan(app: FastAPI):
     # 审计历史清理同样是同步 IO（可能扫上千个文件），移到启动后执行；
     # 长期不重启的部署由 _sampler 每 6 小时复跑一次
     await asyncio.to_thread(audit.cleanup_old)
+    # 采集器预热：先采一轮，保证服务开始接收请求时快照已就绪。
+    # HTTP 读接口不再自己采样（采集与查询分离），没有这一步首屏会 503 几秒。
+    try:
+        snapshots.publish_metrics(await asyncio.to_thread(metrics.sample, True))
+        snapshots.publish_processes(await asyncio.to_thread(collect_process_rows))
+    except Exception as exc:  # 采集失败不应阻止服务启动
+        logger.warning("首轮采集失败: %r", exc)
     task = asyncio.create_task(_sampler())
+    # 事件循环卡顿监控（2.1 迭代 C）：/api/panel/selfcheck 与诊断包读它
+    lag_task = asyncio.create_task(lag_monitor())
+    # 自我看门狗（2.1 迭代 D）：采集器停转/循环卡顿 → 写审计，没人盯屏也能发现
+    watch_task = asyncio.create_task(watchdog())
     # 常驻应用守护：拉起 autostart 应用，并接管崩溃重启
     await supervisor.serve()
     yield
-    task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await task
+    for pending in (task, lag_task, watch_task):
+        pending.cancel()
+    for pending in (task, lag_task, watch_task):
+        with contextlib.suppress(asyncio.CancelledError):
+            await pending
     # 托管应用的去留由交接标记决定：
     # - 升级 / 重启（CLI 先写了标记）→ 保留应用与 pidfile，新实例 adopt_all() 接管；
     # - 其余（--stop、崩溃、Ctrl-C）→ 一并结束，避免留下无人认领的孤儿。
@@ -124,9 +181,25 @@ app = FastAPI(
 )
 
 
-CSP = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
-       "connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; "
-       "frame-ancestors 'none'")
+_CSP_TEMPLATE = ("default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                 "connect-src 'self'{ws}; object-src 'none'; base-uri 'self'; "
+                 "form-action 'self'; frame-ancestors 'none'")
+# 为什么还要显式写 ws://<host>：connect-src 里的 'self' 在 Chrome 71 / Safari 16
+# 之前**不覆盖 WebSocket**（scheme 不同）。旧 Android WebView 与 iOS 15 Safari
+# 恰好是"手机上看服务器面板"的常见环境——网页终端会在控制台报 CSP 拦截，
+# 页面上只是一直"连接中"。这里按请求 Host 放行同源 ws/wss。
+_HOST_CHARS = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]")
+
+
+def _csp_for(host: str | None) -> str:
+    """生成 CSP。host 来自请求头，只接受 IP/域名/端口字符，防止头注入。"""
+    extra = ""
+    if host and len(host) <= 255 and all(ch in _HOST_CHARS for ch in host):
+        extra = f" ws://{host} wss://{host}"
+    return _CSP_TEMPLATE.format(ws=extra)
+
+
+CSP = _csp_for(None)
 
 # 状态变更类方法：对这些请求做 Origin 同源校验（Cookie 认证的 CSRF 纵深防御）
 _STATE_CHANGING = {"POST", "PUT", "PATCH", "DELETE"}
@@ -183,6 +256,24 @@ async def rbac_guard(request: Request, call_next):
     return await call_next(request)
 
 
+# 超过这个耗时就记一条日志（正常请求零日志；测试里会 monkeypatch 成 0）
+SLOW_REQUEST_SECONDS = 2.0
+
+
+@app.middleware("http")
+async def slow_request_log(request: Request, call_next):
+    """慢请求日志（2.1 迭代 D）：access_log 关掉是为了少写盘，但"面板变慢"时
+    就没法定位是哪个端点。这里只记超过 2 秒的请求（正常请求零日志），
+    探活类路径排除（监控每几秒一次，卡了也没意义）。"""
+    started = time.perf_counter()
+    response = await call_next(request)
+    elapsed = time.perf_counter() - started
+    path = request.url.path
+    if elapsed > SLOW_REQUEST_SECONDS and path not in ("/healthz", "/readyz"):
+        logger.warning("慢请求 %.2fs %s %s", elapsed, request.method, path)
+    return response
+
+
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
     if request.method in _STATE_CHANGING and not _origin_ok(request):
@@ -191,10 +282,15 @@ async def security_headers(request: Request, call_next):
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Content-Security-Policy"] = CSP
+    response.headers["Content-Security-Policy"] = _csp_for(request.headers.get("host"))
     response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"
+    elif request.url.path == "/" or request.url.path.startswith("/static/"):
+        # 静态壳必须回源校验（2.1）：面板一键升级后，浏览器不能继续用旧的 app.js
+        # ——否则用户永远看不到新界面，只能靠"清缓存"自救。no-cache 不是不缓存：
+        # ETag/Last-Modified 还在，内容没变就是 304，几乎不花流量。
+        response.headers["Cache-Control"] = "no-cache"
     if request.url.path.endswith("/sw.js"):
         # Service Worker 的默认最大作用域是脚本所在目录（/static/）。不显式放开，
         # PWA 的离线壳与根页面 fetch 处理都不生效（manifest 的 scope 写的是 /）。
@@ -257,6 +353,24 @@ async def healthz(request: Request):
     return {"ok": True}
 
 
+@app.get("/readyz")
+async def readyz():
+    """就绪检查：依赖坏了返回 503，但进程可能还活着（存活看 /healthz）。
+
+    两者分开的意义：``/healthz`` 只回答"进程在不在"（重启判定）；
+    这里回答"能不能正常干活"（摘流量判定）。指标库打不开、配置读不出、
+    采集器没起来时，服务该被判为未就绪，而不是让用户对着空页面猜。
+    """
+    checks = {
+        "config": config.load_error is None,
+        "metrics_store": metrics_store.healthy,
+        "collector": snapshots.metrics() is not None,
+    }
+    ok = all(checks.values())
+    return JSONResponse(status_code=200 if ok else 503,
+                        content={"ok": ok, "checks": checks})
+
+
 @app.get("/api/system/version")
 async def system_version(_session: dict = Depends(require_auth)):
     """版本信息（需登录）：前端升级流程轮询用，公网不可见。"""
@@ -282,6 +396,13 @@ async def favicon():
 
 
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+# 文本响应压缩（2.1 迭代 D）：实测 app.js 305KB → 81KB、style.css 37KB → 9KB，
+# 手机移动网络首屏少下 ~250KB；轮询的 JSON（进程 35KB、端口/文件列表）同样受益，
+# 长期运行的流量成本也一起降。大文件下载**不能**压：zip/tar/图片本来就压不动，
+# 再压一遍只是把 CPU 烧满（单核 100% 跑 1GB），所以那些响应显式带
+# Content-Encoding: identity，Starlette 见到已有的 content-encoding 就跳过。
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 
 def local_addresses() -> list[str]:
@@ -493,6 +614,21 @@ def main() -> int:
         print("  终端、文件管理、电源等敏感功能已锁定")
         return 0
 
+    # 临时目录挪到数据盘（2.1）：multipart 解析 / 打包 / 上传半成品都走 tempfile，
+    # 容器里 /tmp 是 tmpfs 时，一次大上传就能把内存打满（先杀面板）。
+    # 放在进程启动处而不是 lifespan：这是**进程级**设置，测试用 TestClient 不该被改动
+    # （pytest 的 tmp_path 也基于 tempfile，挪走会让一批用例的路径语义变形）。
+    from .utils import ensure_workdir
+
+    logger.info("临时目录: %s", ensure_workdir(config.path))
+    # 单实例保护（2.1）：拿到失败就直接退出并说清原因，不必等 uvicorn 起完端口
+    from .instance import acquire as _acquire_instance, lock_path_for as _lock_path
+
+    try:
+        _acquire_instance(_lock_path(config.path))
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     banner(args.host, args.port)
     uvicorn.run(
         app,

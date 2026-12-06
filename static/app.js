@@ -26,6 +26,9 @@ const I18N = {
       this.dict = {};
       this.locale = 'zh-CN';
     }
+    // <html lang> 跟着切换（2.1）：浏览器的断词/拼音标注/朗读都看它，
+    // 切到英文却还声明 zh-CN 会让屏幕阅读器用中文音素念英文。
+    try { document.documentElement.lang = this.locale; } catch (err) { /* 非浏览器环境 */ }
     try { localStorage.setItem('sp-locale', this.locale); } catch (err) { /* 隐私模式忽略 */ }
     return this.locale;
   },
@@ -53,7 +56,9 @@ const I18N = {
 // 因此下面这些判断在兼容模式下永远等价于"全部允许"。
 let authUser = { username: 'admin', role: 'admin', multiUser: false };
 const isAdmin = () => authUser.role === 'admin';
-const canOperate = () => authUser.role === 'admin' || authUser.role === 'operator';
+// 自检/诊断要求内网模式且至少 operator（矩阵声明 INTERNAL+OPERATOR）——
+// viewer 打开设置页不该看到一个必然 403 的卡片
+const canSelfcheck = () => isInternal() && authUser.role !== 'viewer';
 
 function esc(value) {
   return S(value ?? '').replace(/[&<>"']/g, (c) => ({
@@ -72,8 +77,11 @@ async function copyText(text, label = '已复制到剪贴板') {
       area.style.opacity = '0';
       document.body.appendChild(area);
       area.select();
-      document.execCommand('copy');
+      // execCommand 失败时返回 false 而**不抛异常**：不检查就会提示"已复制"，
+      // 用户粘贴出来是空的（http 部署 / 老浏览器上的真实坑）
+      const copied = document.execCommand('copy');
       area.remove();
+      if (!copied) throw new Error('execCommand 返回 false');
     }
     toast(label);
   } catch (err) {
@@ -121,6 +129,39 @@ function bar(pct, cls) {
 }
 
 /* ============================ Toast / 模态框 ============================ */
+
+// 兜底（2.1）：某个 async 事件处理器忘了 catch 时，别让错误只留在控制台——
+// 用户只会看到"点了没反应"。ApiError 已由调用方 toast 过，这里不再重复。
+let lastUnhandled = { at: 0, msg: '' };
+window.addEventListener('unhandledrejection', (event) => {
+  const reason = event.reason;
+  const message = (reason && reason.message) || '未知错误';
+  if (reason && reason.name === 'ApiError') return;
+  console.error(reason);
+  const now = Date.now();
+  if (now - lastUnhandled.at < 3000 && lastUnhandled.msg === message) return;  // 防刷屏
+  lastUnhandled = { at: now, msg: message };
+  toast(`操作失败：${message}`, 'err');
+});
+
+// 同步异常兜底（2.1 迭代 F）：上面的 unhandledrejection 只覆盖 Promise。
+// 同步代码抛错（渲染函数里读到 undefined 属性、事件处理器直接 throw）时，
+// 页面只会"点了没反应"——控制台之外没有任何线索。
+window.addEventListener('error', (event) => {
+  // 资源加载失败（script / img / link）也会走 error 事件，target 是元素：
+  // 它们有各自的处理（懒加载失败有专门提示），这里只管脚本运行时异常。
+  if (event.target && event.target !== window && event.target.tagName) return;
+  const message = (event.error && event.error.message) || event.message || '未知错误';
+  console.error(event.error || message);
+  const now = Date.now();
+  if (now - lastUnhandled.at < 3000 && lastUnhandled.msg === message) return;  // 防刷屏（与上面共用）
+  lastUnhandled = { at: now, msg: message };
+  try {
+    toast(`界面出错：${message}`, 'err');
+  } catch (err) {
+    /* 兜底本身不能再抛：toast 容器可能还没渲染出来 */
+  }
+});
 
 function toast(message, type = 'ok', timeout = 3400) {
   const node = document.createElement('div');
@@ -241,14 +282,17 @@ function promptDialog({ title, label, value = '', confirmText = '确定' }) {
 }
 
 /* ============================ API 客户端 ============================ */
+// 实现见 static/core/api.js（2.1 前端分层）：超时、错误语义、401 跳登录、
+// 断网横幅统一一处，视图不能再各写裸 fetch。
+// 这里只注入本页的 UI 行为，并保留原有全局名字——40+ 个调用点一行没改。
 
-class ApiError extends Error {
-  constructor(message, status) { super(message); this.status = status; }
-}
-
-let netFailures = 0;  // 连续失败计数：达到阈值显示断网横幅，成功即归零
+let offlineShown = false;
 
 function setOfflineBanner(show) {
+  // 幂等（2.1 审计）：每次请求成功都会回调 onNetworkChange(false)，
+  // 不做去重等于每 2 秒写一次 style，白白触发样式重算。
+  if (show === offlineShown) return;
+  offlineShown = show;
   let banner = document.getElementById('offline-banner');
   if (!banner) {
     banner = document.createElement('div');
@@ -262,83 +306,53 @@ function setOfflineBanner(show) {
   banner.style.display = show ? 'block' : 'none';
 }
 
-async function request(method, url, payload, isForm = false, timeoutMs = 120000, extraHeaders = null) {
-  const options = { method, headers: {}, credentials: 'same-origin' };
-  if (extraHeaders) Object.assign(options.headers, extraHeaders);
-  if (payload !== undefined && payload !== null) {
-    if (isForm) {
-      options.body = payload;
-    } else {
-      options.headers['Content-Type'] = 'application/json';
-      options.body = JSON.stringify(payload);
-    }
-  }
-  // 超时兜底：后端挂死 / 网络半死时请求不再永远悬着，界面不会永久卡在「加载中」
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  options.signal = controller.signal;
-  let response;
-  try {
-    response = await fetch(url, options);
-  } catch (err) {
-    netFailures += 1;
-    if (netFailures >= 2) setOfflineBanner(true);
-    throw new ApiError(
-      err && err.name === 'AbortError' ? `请求超时（${Math.round(timeoutMs / 1000)}s），请稍后重试` : '无法连接服务器',
-      0,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  netFailures = 0;
-  setOfflineBanner(false);
-  if (response.status === 401) {
-    showLogin(true);
-    throw new ApiError('登录已过期，请重新登录', 401);
-  }
-  let data = null;
-  const text = await response.text();
-  if (text) {
-    try { data = JSON.parse(text); } catch (err) { data = { detail: text }; }
-  }
-  if (!response.ok) {
-    throw new ApiError((data && data.detail) || `请求失败 (${response.status})`, response.status);
-  }
-  return data;
-}
-
-/** 高危操作的服务端确认令牌（2.0）：2 分钟有效、绑定动作。 */
-async function confirmToken(action) {
-  const res = await request('POST', '/api/panel/confirm', { action });
-  return res.token;
-}
-
-const api = {
-  get: (url, timeoutMs) => request('GET', url, undefined, false, timeoutMs || 120000),
-  post: (url, body, timeoutMs) => request('POST', url, body, false, timeoutMs || 120000),
-  put: (url, body, timeoutMs) => request('PUT', url, body, false, timeoutMs || 120000),
-  del: (url, timeoutMs) => request('DELETE', url, undefined, false, timeoutMs || 120000),
-  // 需要请求体的 DELETE（如删除某一行 SSH 公钥）
-  delBody: (url, body, timeoutMs) => request('DELETE', url, body, false, timeoutMs || 120000),
-  upload: (url, formData, timeoutMs) => request('POST', url, formData, true, timeoutMs || 600000),
-  postConfirmed: async (url, body, action, timeoutMs) =>
-    request('POST', url, body, false, timeoutMs || 120000,
-            { 'X-Confirm-Token': await confirmToken(action) }),
-  delConfirmed: async (url, action, timeoutMs) =>
-    request('DELETE', url, undefined, false, timeoutMs || 120000,
-            { 'X-Confirm-Token': await confirmToken(action) }),
-  uploadConfirmed: async (url, formData, action, timeoutMs) =>
-    request('POST', url, formData, true, timeoutMs || 600000,
-            { 'X-Confirm-Token': await confirmToken(action) }),
-};
+const API = window.SPApi.create({
+  onUnauthorized: () => showLogin(true),
+  onNetworkChange: (offline) => setOfflineBanner(offline),
+});
+const ApiError = API.ApiError;
+const api = API.api;
+const request = API.request;
 
 /* ============================ 折线图 ============================ */
+
+/* 历史曲线的「数据实际覆盖范围」。
+ *
+ * 库里的历史是**从升级那一刻开始积累**的：按钮写着「30 天」，实际可能只有
+ * 3 天数据。曲线右对齐铺满整屏，用户完全看不出这件事——还以为是完整的 30 天
+ * 趋势。短于窗口 80% 时把真实跨度说明白（2.1 迭代 F）。
+ */
+const HIST_WINDOW_SECONDS = { '1h': 3600, '1d': 86400, '30d': 30 * 86400, '365d': 365 * 86400 };
+
+function historyCoverage(points, range) {
+  const windowSec = HIST_WINDOW_SECONDS[range] || 3600;
+  if (!points || points.length < 2) return { text: '', short: true };
+  const first = Number(points[0].time) * 1000;
+  const last = Number(points[points.length - 1].time) * 1000;
+  const spanSec = Math.max(0, (last - first) / 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const fmt = (ms) => {
+    const d = new Date(ms);
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  };
+  const hours = spanSec / 3600;
+  const spanTxt = hours >= 48 ? `${Math.round(hours / 24)} 天`
+    : hours >= 1 ? `${hours.toFixed(hours >= 10 ? 0 : 1)} 小时`
+      : `${Math.round(spanSec / 60)} 分钟`;
+  const short = spanSec < windowSec * 0.8;
+  return {
+    short,
+    text: short ? `仅 ${spanTxt} 数据（${fmt(first)} → ${fmt(last)}）`
+      : `${fmt(first)} → ${fmt(last)} · ${spanTxt}`,
+  };
+}
 
 class Chart {
   constructor(canvas, opts = {}) {
     this.canvas = canvas;
     this.series = opts.series || [{ color: '#ffd802' }];
     this.capacity = opts.capacity || 60;
+    this.minCapacity = this.capacity;   // 实时图的滑动窗口下限（load 不会低于它）
     this.fixedMax = opts.max ?? null;
     this.height = opts.height || 46;
     this.fmt = opts.fmt || ((v) => S(Math.round(v)));
@@ -373,7 +387,13 @@ class Chart {
   }
 
   load(points, pick) {
-    this.data = points.map((p) => pick(p).map(Number)).slice(-this.capacity);
+    // 历史范围切换时点数差很多（1h≈360、1d≈1441、30d≈721、365d≈366）。
+    // 原来固定 slice(-capacity)（capacity=60）——选「30 天」实际只画最后
+    // 60 个点（约 2.5 天），范围按钮形同虚设，而且因为右对齐铺满整屏，
+    // 肉眼完全看不出被截断了。load 是"整批换数据"，capacity 必须跟着点数走；
+    // 每次重设而不是单调增大，否则切回小范围会缩在右侧 1/4。
+    this.data = points.map((p) => pick(p).map(Number));
+    this.capacity = Math.max(this.minCapacity, this.data.length);
     this.draw();
   }
 
@@ -387,8 +407,12 @@ class Chart {
     const width = this.width || canvas.clientWidth || 300;
     const height = this.height;
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.max(1, Math.round(width * dpr));
-    canvas.height = Math.round(height * dpr);
+    // 只在尺寸变化时改 canvas 尺寸（2.1）：每次赋值 width/height 都会重建位图
+    // 缓冲区并重置上下文状态。8 个图 × 每 2 秒本来就只是"重画"，不该顺带重新分配。
+    const pxWidth = Math.max(1, Math.round(width * dpr));
+    const pxHeight = Math.round(height * dpr);
+    if (canvas.width !== pxWidth) canvas.width = pxWidth;
+    if (canvas.height !== pxHeight) canvas.height = pxHeight;
     const ctx = canvas.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, width, height);
@@ -454,7 +478,10 @@ class Chart {
 
 // 可见性感知轮询：页面切到后台（标签隐藏/最小化）时让轮询空转，回前台再继续。
 // 否则一堆 setInterval 在后台标签里照样每 2~5 秒打一轮接口，纯浪费服务器。
+// 统一走轮询总线（static/core/live.js）：可见性门控 + 失败退避 + 单飞 + 回前台补拉。
+// 返回值仍是 setInterval 兼容的数值 id，视图侧的 clearInterval 清理方式不变。
 function every(ms, fn) {
+  if (window.SPLive && window.SPLive.every) return window.SPLive.every(ms, fn);
   return setInterval(() => { if (!document.hidden) fn(); }, ms);
 }
 
@@ -490,15 +517,50 @@ const live = {
   stop() { clearInterval(this.timer); this.timer = null; },
 };
 
+// 局部卡片取数失败时的统一降级：只在"还没有数据"时显示原因——
+// 已经有旧数据就保留（偶发失败用旧值比换成错误提示更有用）。
+function failNote(selector, err) {
+  const box = $(selector);
+  if (!box || box.querySelector('table')) return;
+  box.innerHTML = `<div class="empty">读取失败：${esc(err.message)}</div>`;
+}
+
 function renderTopbar(m) {
   if (!m) return;
-  $('#topbar-stats').innerHTML = [
-    `<span class="badge info">CPU ${m.cpu.toFixed(1)}%</span>`,
-    `<span class="badge ${m.mem.percent > 85 ? 'danger' : 'ok'}">内存 ${m.mem.percent.toFixed(0)}%</span>`,
-    `<span class="badge">负载 ${m.load[0].toFixed(2)}</span>`,
-    `<span class="badge">进程 ${m.processes}</span>`,
-  ].join('');
-  $('#footer-uptime').textContent = `运行 ${duration(m.uptime)}`;
+  const box = $('#topbar-stats');
+  if (!box) return;
+  // 键控更新（2.1）：这段每 2 秒被调一次，原来每次重建 5 个节点——
+  // 手机上有轻微闪烁与布局抖动，也让 hover/焦点状态白丢。现在只改变化的文字。
+  // 注意 stale 用 .hidden **class** 而不是 hidden 属性：.badge 是 inline-flex，
+  // 会覆盖 UA 的 [hidden]{display:none}（CSS 层的经典坑）。
+  if (!box.querySelector('[data-tb]')) {
+    box.innerHTML = `
+      <span class="badge danger hidden" data-tb="stale">⚠ 数据延迟 <b>0</b>s</span>
+      <span class="badge info">CPU <b>0.0</b>%</span>
+      <span class="badge">内存 <b>0</b>%</span>
+      <span class="badge">负载 <b>0.00</b></span>
+      <span class="badge">进程 <b>0</b></span>`;
+  }
+  const write = (el, text) => { if (el && el.textContent !== text) el.textContent = text; };
+  const nums = box.querySelectorAll('b');
+  write(nums[1], m.cpu.toFixed(1));
+  write(nums[2], m.mem.percent.toFixed(0));
+  write(nums[3], m.load[0].toFixed(2));
+  write(nums[4], String(m.processes));
+  const mem = nums[2].parentElement;
+  const memCls = `badge ${m.mem.percent > 85 ? 'danger' : 'ok'}`;
+  if (mem.className !== memCls) mem.className = memCls;
+
+  // 快照过期（采集器卡住 / 事件循环被阻塞）时显式标注：否则用户看到的是一串
+  // "冻结的数字"，还以为一切正常——这比报错更危险（2.1 审计）。
+  const stale = box.querySelector('[data-tb="stale"]');
+  stale.classList.toggle('hidden', !m.stale);
+  if (m.stale) {
+    const age = Number(m.age || 0).toFixed(0);
+    write(nums[0], age);
+    stale.title = `后台采集器已 ${age} 秒未更新，以下数值可能已过期`;
+  }
+  write($('#footer-uptime'), `运行 ${duration(m.uptime)}`);
 }
 
 /* ============================ 视图注册与路由 ============================ */
@@ -1039,7 +1101,7 @@ registerView('overview', {
             <td><div class="cell-main">${esc(p.name)}</div><div class="cell-sub">${esc(p.cmdline.slice(0, 70))}</div></td>
             <td>${esc(p.user)}</td><td class="num">${p.cpu.toFixed(1)}%</td><td class="num">${p.mem.toFixed(1)}%</td></tr>`).join('')}
           </tbody></table>` : '<div class="empty">无数据</div>';
-      } catch (err) { /* 忽略 */ }
+      } catch (err) { failNote('#ov-procs', err); }
     }
 
     async function loadNets() {
@@ -1060,7 +1122,7 @@ registerView('overview', {
               <td><span class="badge ${i.up ? 'ok' : 'danger'}">${i.up ? '已启用' : '已关闭'}</span></td>
               <td class="num">${bytes(i.bytes_recv)}</td><td class="num">${bytes(i.bytes_sent)}</td></tr>`;
           }).join('')}</tbody></table>` : '<div class="empty">无网络接口</div>') + note;
-      } catch (err) { /* 忽略 */ }
+      } catch (err) { failNote('#ov-nets', err); }
     }
 
     await Promise.all([loadProcs(), loadNets()]);
@@ -1109,6 +1171,7 @@ registerView('performance', {
         <span class="dim" style="font-size:12px">历史范围</span>
         ${[['1h', '1 小时'], ['1d', '1 天'], ['30d', '30 天'], ['365d', '365 天']]
     .map(([v, label]) => `<button class="btn sm ${v === '1h' ? 'primary' : 'ghost'}" data-history-range="${v}">${label}</button>`).join('')}
+        <span class="dim hidden" id="pf-hist-hint" style="font-size:12px"></span>
         <div class="spacer"></div>
         <span class="badge" id="pf-power" title="整机功耗（Intel RAPL，部分机器不可读）">功耗 -- W</span>
       </div>
@@ -1155,25 +1218,77 @@ registerView('performance', {
     res.own(() => Object.values(charts).forEach((c) => c.destroy()));
 
     let histSeq = 0;
+    // 历史曲线只在切范围时拉一次，之后**再也不刷新**：停在「30 天」页面上
+    // 10 分钟，曲线一直不动，看起来像采集停了。按范围给不同的刷新节奏
+    // （短窗口靠更频繁的刷新看趋势，长窗口数据变化慢，没必要频繁拉）。
+    const HIST_REFRESH_MS = { '1h': 30000, '1d': 120000, '30d': 600000, '365d': 1800000 };
+    let histTimer = null;
+    function scheduleHistory() {
+      clearTimeout(histTimer);
+      const wait = HIST_REFRESH_MS[historyRange] || 30000;
+      histTimer = setTimeout(async () => {
+        if (!document.hidden) await loadHistory();
+        scheduleHistory();   // 无论如何继续排下一轮（页面隐藏期间不请求，回来立刻拉）
+      }, wait);
+    }
+    res.own(() => clearTimeout(histTimer));
+    // 从后台切回来时立刻拉一次：否则最长要等一个刷新周期（365d 是 30 分钟），
+    // 用户看到的是"切回来还是老曲线"。同时把定时器按当前范围重排。
+    const onVisible = () => {
+      if (document.hidden) return;
+      loadHistory();
+      scheduleHistory();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    res.own(() => document.removeEventListener('visibilitychange', onVisible));
+
     async function loadHistory() {
       // 请求序号：连点「1 小时 → 30 天」时，慢的旧请求不能覆盖新选择
       const seq = ++histSeq;
+      // 失败与"没有数据"必须分开说：原来 catch 里直接返回 {points: []}，
+      // 网络抖动都会把四张曲线清空，用户只看到图表突然全空、没有任何解释。
       const data = await api.get(`/api/system/history?period=${encodeURIComponent(historyRange)}`)
-        .catch(() => ({ points: [] }));
+        .catch(() => null);
       if (seq !== histSeq) return;
+      const hint = $('#pf-hist-hint');
+      if (!data) {
+        // 保留上一次的曲线（旧数据比空白有用），只给一行提示
+        hint.textContent = '历史数据加载失败，稍后自动重试';
+        hint.classList.remove('hidden');
+        return;
+      }
       const points = data.points || [];
+      if (points.length < 2) {
+        // 少于 2 个点时 Chart 画不出线（draw 里 `length < 2` 直接 return），
+        // 面板会是一块空白——必须说明原因，否则看起来像图表坏了。
+        hint.textContent = '暂无足够数据（采集器刚启动，至少需要 2 个采样点）';
+        hint.classList.remove('hidden');
+      } else {
+        // 把真实覆盖范围写出来：库里可能只有"升级后的这 3 天"，
+        // 而按钮上写着 30 天（见 historyCoverage 注释）
+        const cov = historyCoverage(points, historyRange);
+        if (cov.text) {
+          hint.textContent = cov.text;
+          hint.classList.remove('hidden');
+        } else {
+          hint.classList.add('hidden');
+          hint.textContent = '';
+        }
+      }
       charts.cpu.load(points, (p) => [p.cpu]);
       charts.mem.load(points, (p) => [p.mem]);
       charts.disk.load(points, (p) => [p.disk_read, p.disk_write]);
       charts.net.load(points, (p) => [p.net_recv, p.net_sent]);
     }
     await loadHistory();
+    scheduleHistory();
     $$('[data-history-range]', root).forEach((btn) => btn.addEventListener('click', async () => {
       historyRange = btn.dataset.historyRange;
       $$('[data-history-range]', root).forEach((b) => {
         b.className = `btn sm ${b.dataset.historyRange === historyRange ? 'primary' : 'ghost'}`;
       });
       await loadHistory();
+      scheduleHistory();   // 换范围后按新节奏重排
     }));
 
     let coresBuilt = -1;
@@ -1240,7 +1355,7 @@ registerView('performance', {
             <td class="num">${bytes(p.rss)}</td>
             <td class="cell-sub">${esc(p.cmdline.slice(0, 90))}</td></tr>`).join('')}</tbody></table>`
           : '<div class="empty">无数据</div>';
-      } catch (err) { /* 忽略 */ }
+      } catch (err) { failNote('#pf-procs', err); }
     }
     await loadProcs();
     const procTimer = every(5000, loadProcs);
@@ -1256,12 +1371,40 @@ registerView('performance', {
 
 /* ============================ 视图：网页终端 ============================ */
 
+// 终端组件懒加载（2.1）：xterm.js + fit 插件约 300KB，只看概览的用户不该为它
+// 付出首屏解析时间。只在真正进入终端视图时注入；失败时由调用方给出可操作提示。
+let xtermLoader = null;
+function loadXterm() {
+  if (typeof Terminal !== 'undefined' && typeof FitAddon !== 'undefined') {
+    return Promise.resolve();
+  }
+  if (xtermLoader) return xtermLoader;
+  const loadScript = (src) => new Promise((ok, fail) => {
+    const tag = document.createElement('script');
+    tag.src = src;
+    tag.onload = ok;
+    tag.onerror = () => fail(new Error(src));
+    document.head.appendChild(tag);
+  });
+  xtermLoader = loadScript('/static/vendor/xterm.js')
+    .then(() => loadScript('/static/vendor/addon-fit.js'))
+    .catch((err) => { xtermLoader = null; throw err; });  // 允许下次重试
+  return xtermLoader;
+}
+
 registerView('terminal', {
   title: '网页终端',
   fullbleed: true,
   async render(root) {
     // xterm 是本地 vendor 文件：缺失（安装不完整/离线壳未缓存）时给出可操作提示，
     // 而不是整页"加载失败"并抛 ReferenceError
+    try {
+      await loadXterm();
+    } catch (err) {
+      root.innerHTML = '<div class="card"><div class="empty">终端组件加载失败'
+        + '（/static/vendor/xterm.js 缺失或无法读取）。请重新执行安装脚本，或改用系统 SSH。</div></div>';
+      return null;
+    }
     if (typeof Terminal === 'undefined') {
       root.innerHTML = '<div class="card"><div class="empty">终端组件未加载'
         + '（/static/vendor/xterm.js 缺失）。请重新执行安装脚本，或改用系统 SSH。</div></div>';
@@ -1463,6 +1606,8 @@ registerView('logs', {
     let timer = null;
     let busy = false;
     let followWs = null;
+    let followTimer = null;   // 断线重连定时器
+    let followRetry = 0;      // 连续重连次数（连上即归零）
     let paintTimer = null;
 
     function paintSoon() {
@@ -1474,6 +1619,7 @@ registerView('logs', {
     res.own(() => clearTimeout(paintTimer));
 
     function stopFollow() {
+      if (followTimer) { clearTimeout(followTimer); followTimer = null; }
       if (followWs) {
         try { followWs.close(); } catch (_) { /* 已关闭 */ }
         followWs = null;
@@ -1495,12 +1641,22 @@ registerView('logs', {
       }
       const path = fileEl.value;
       if (!path) { toast('没有可用的日志文件', 'warn'); return; }
+      followRetry = 0;
+      connectFollow(path);
+    }
+
+    // 断线自动重连（2.1）：终端早就有退避重连，日志跟随原先只是把勾去掉——
+    // 手机切网 / 面板重启后"实时跟随"静默停止，用户还以为在跟。
+    // 与终端同样的 1.5s→30s 退避，但次数封顶（日志不像终端那样必须在线）。
+    function connectFollow(path) {
       const scheme = location.protocol === 'https:' ? 'wss' : 'ws';
       const ws = new WebSocket(
         `${scheme}://${location.host}/api/logs/ws?path=${encodeURIComponent(path)}&lines=100`);
       followWs = ws;
+      ws.onopen = () => { followRetry = 0; };
       ws.onmessage = (event) => {
         if (String(event.data).startsWith('[error]')) {
+          // 服务端明确拒绝（权限/文件消失）：重连也没用，如实停下
           toast(String(event.data).replace('[error] ', ''), 'err');
           stopFollow();
           return;
@@ -1514,11 +1670,18 @@ registerView('logs', {
         paintSoon();
       };
       ws.onclose = () => {
-        if (followWs === ws) {
-          followWs = null;
+        if (followWs !== ws) return;   // 用户主动停止（stopFollow 已置空）
+        followWs = null;
+        if (followRetry >= 5) {
           const box = $('#log-follow');
           if (box) box.checked = false;
+          toast('实时跟随已断开且多次重连失败，请手动重新开启', 'warn');
+          return;
         }
+        const delay = Math.min(1500 * Math.pow(2, followRetry), 30000);
+        followRetry += 1;
+        toast(`日志跟随断线，${Math.round(delay / 1000)} 秒后重连（${followRetry}/5）`, 'warn');
+        followTimer = setTimeout(() => { followTimer = null; connectFollow(path); }, delay);
       };
     }
 
@@ -1633,7 +1796,9 @@ registerView('storage', {
           <h2>目录占用分析</h2>
           <div class="row" style="margin-bottom:12px">
             <input class="input" id="st-path" value="/" style="flex:1;min-width:160px">
-            <button class="btn primary" id="st-analyze">分析</button>
+            ${isInternal()
+              ? '<button class="btn primary" id="st-analyze">分析</button>'
+              : '<button class="btn primary" id="st-analyze" disabled title="目录分析会触发全盘 du，仅在内部模式下可用">分析（内网模式）</button>'}
           </div>
           <div id="st-dirsize"><div class="dim" style="font-size:12px">输入目录路径后点击“分析”，统计各子目录占用（大目录可能较慢）。</div></div>
         </div>
@@ -1712,7 +1877,7 @@ registerView('storage', {
             <td>${esc(m.fstype)}</td><td class="cell-sub">${esc(m.options)}</td>
             <td class="actions">${isInternal() ? `<button class="btn sm" data-umount="${esc(m.mountpoint)}">卸载</button>` : ''}</td>
           </tr>`).join('')}</tbody></table>` : '<div class="empty">无挂载记录</div>';
-      } catch (err) { /* 忽略 */ }
+      } catch (err) { failNote('#st-mounts', err); }
     }
 
     $('#st-refresh').onclick = () => { loadOverview(); loadMounts(); };
@@ -1808,6 +1973,51 @@ registerView('processes', {
     let timer = null;
     let rows = [];
     let loadSeq = 0;
+    let procTable = null;
+    let staleSeconds = 0;  // 快照过期秒数；>0 时禁用结束/强制（PID 可能已被复用）
+
+    // 键控渲染（2.1）：按 pid 复用 <tr>，只更新变化的单元格。
+    // 整表 innerHTML 重建会每 4 秒销毁重建 2000 个节点，低端设备上能看出闪烁，
+    // 行内 hover/选中状态也保不住（详见 static/core/table.js 的说明）。
+    function mountProcTable(host) {
+      return SPTable.mount(host, {
+        empty: '没有匹配的进程',
+        keyOf: (p) => p.pid,
+        columns: [
+          { label: 'PID', cls: 'num', cellClass: 'num', sortKey: 'pid', render: (p) => p.pid },
+          { label: '名称', cellClass: 'cell-main', render: (p) => esc(p.name) },
+          { label: '用户', hideSm: true, render: (p) => esc(p.user) },
+          { label: 'CPU%', cls: 'num', cellClass: 'num', render: (p) => p.cpu.toFixed(1) },
+          { label: '内存%', cls: 'num', cellClass: 'num', render: (p) => p.mem.toFixed(1) },
+          { label: 'RSS', cls: 'num', cellClass: 'num', hideSm: true, render: (p) => bytes(p.rss) },
+          { label: '状态', hideSm: true, render: (p) => `<span class="badge ${p.status === 'running' ? 'ok' : ''}">${esc(p.status)}</span>` },
+          { label: '启动时间', cellClass: 'cell-sub', hideSm: true, render: (p) => datetime(p.create_time) },
+          { label: '命令', cellClass: 'cell-sub', hideSm: true, render: (p) => `<span title="${esc(p.cmdline)}">${esc(p.cmdline.slice(0, 80))}</span>` },
+          { label: '', cellClass: 'actions', render: () => `
+              <button class="btn sm ghost" data-act="detail">详情</button>
+              ${isInternal() && !staleSeconds ? `<button class="btn sm" data-act="term">结束</button>
+              <button class="btn sm danger" data-act="kill">强制</button>`
+                : (isInternal() ? `<span class="dim" title="进程快照已过期，PID 可能已被复用，结束操作已禁用">数据过期</span>` : '')}` },
+        ],
+        onSort: (sort) => {
+          const select = $('#ps-sort');
+          if (select) select.value = sort;
+          load();
+        },
+        onAction: (key, action) => {
+          const proc = rows.find((row) => String(row.pid) === String(key));
+          if (!proc) return;
+          // 双保险：按钮虽然被换成"数据过期"，键盘/脚本仍可能触发旧节点上的点击
+          if (action !== 'detail' && staleSeconds) {
+            toast(`进程快照已过期 ${staleSeconds} 秒，PID 可能已被复用，请先刷新`, 'err');
+            return;
+          }
+          if (action === 'detail') showDetail(proc);
+          if (action === 'term') sendSignal(proc, 'term');
+          if (action === 'kill') sendSignal(proc, 'kill');
+        },
+      });
+    }
 
     async function load() {
       // 先把本次要写的节点抓在手里。视图可能已经被切走（上一代定时器 / 迟到的防抖回调），
@@ -1828,30 +2038,19 @@ registerView('processes', {
         const data = await api.get(`/api/processes?limit=200&sort=${sort}&q=${q}`);
         if (seq !== loadSeq) return;  // 期间已有更新的请求返回，这份旧数据作废
         rows = data.processes;
+        // 快照过期说明采集器卡住了：数据照实显示，但把"不可信"标出来，
+        // 并禁用结束/强制——长时间过期后 PID 可能已被系统复用（2.1 审计）。
+        staleSeconds = data.stale ? Math.round(data.age || 0) : 0;
         const countEl = $('#ps-count');
-        if (countEl) countEl.textContent = `${data.total} 个进程`;
-        table.innerHTML = rows.length ? `
-          <table class="data"><thead><tr>
-            <th class="sortable" data-sort="pid">PID</th><th>名称</th><th>用户</th>
-            <th class="num">CPU%</th><th class="num">内存%</th><th class="num">RSS</th>
-            <th>状态</th><th>启动时间</th><th>命令</th><th></th></tr></thead>
-          <tbody>${rows.map((p, index) => `<tr data-index="${index}">
-            <td class="num">${p.pid}</td>
-            <td class="cell-main">${esc(p.name)}</td>
-            <td>${esc(p.user)}</td>
-            <td class="num">${p.cpu.toFixed(1)}</td>
-            <td class="num">${p.mem.toFixed(1)}</td>
-            <td class="num">${bytes(p.rss)}</td>
-            <td><span class="badge ${p.status === 'running' ? 'ok' : ''}">${esc(p.status)}</span></td>
-            <td class="cell-sub">${datetime(p.create_time)}</td>
-            <td class="cell-sub" title="${esc(p.cmdline)}">${esc(p.cmdline.slice(0, 80))}</td>
-            <td class="actions">
-              <button class="btn sm ghost" data-act="detail" data-index="${index}">详情</button>
-              ${isInternal() ? `<button class="btn sm" data-act="term" data-index="${index}">结束</button>
-              <button class="btn sm danger" data-act="kill" data-index="${index}">强制</button>` : ''}
-            </td></tr>`).join('')}</tbody></table>`
-          : '<div class="empty">没有匹配的进程</div>';
+        if (countEl) {
+          countEl.innerHTML = staleSeconds
+            ? `<span class="badge danger">数据过期 ${staleSeconds}s</span> ${data.total} 个进程`
+            : `${data.total} 个进程`;
+        }
+        if (!procTable) procTable = mountProcTable(table);
+        procTable.update(rows);
       } catch (err) {
+        procTable = null;  // 下次成功时重建（避免继续写已脱离文档的 table）
         table.innerHTML = `<div class="empty">读取失败：${esc(err.message)}</div>`;
       }
     }
@@ -1887,7 +2086,8 @@ registerView('processes', {
             <dt>启动时间</dt><dd>${datetime(d.create_time)}</dd>
             <dt>可执行文件</dt><dd>${esc(d.exe || '-')}</dd>
             <dt>工作目录</dt><dd>${esc(d.cwd || '-')}</dd>
-            <dt>命令行</dt><dd>${esc(d.cmdline)}</dd>
+            <dt>命令行</dt><dd><span style="word-break:break-all">${esc(d.cmdline)}</span>
+              <button class="btn sm ghost" data-copy="cmdline">复制</button></dd>
           </dl>
           <div>
             <h2 style="font-size:12px;color:var(--text-dim);margin:4px 0 8px">打开的端口 / 连接</h2>
@@ -1907,6 +2107,10 @@ registerView('processes', {
       } catch (err) {
         body.innerHTML = `<div class="empty">${esc(err.message)}</div>`;
       }
+      // 复制命令行：排查时几乎总要把这串拿去别处（grep / ps / 问人）
+      body.querySelector('[data-copy="cmdline"]')?.addEventListener('click', () => {
+        copyText(proc.cmdline, '命令行已复制');
+      });
       return modal;
     }
 
@@ -1925,23 +2129,6 @@ registerView('processes', {
     };
     timer = every(4000, load);
     res.own(() => clearInterval(timer));   // 先登记再生效：render 抛错时路由也能关掉它
-
-    $('#ps-table').onclick = (event) => {
-      const sorter = event.target.closest('[data-sort]');
-      if (sorter) {  // PID 表头接上排序（此前是死交互）
-        $('#ps-sort').value = sorter.dataset.sort;
-        load();
-        return;
-      }
-      const target = event.target.closest('[data-act]');
-      if (!target) return;
-      const proc = rows[Number(target.dataset.index)];
-      if (!proc) return;
-      const action = target.dataset.act;
-      if (action === 'detail') showDetail(proc);
-      if (action === 'term') sendSignal(proc, 'term');
-      if (action === 'kill') sendSignal(proc, 'kill');
-    };
 
     await load();
     return () => { clearInterval(timer); clearTimeout(searchTimer); };
@@ -1966,6 +2153,7 @@ registerView('apps-port', {
       <div class="card flush"><div class="table-wrap" id="apps-table"><div class="empty">加载中…</div></div></div>`;
 
     let timer = null;
+    let appsTable = null;
 
     function portChips(ports) {
       return ports.map((p) => {
@@ -1987,6 +2175,23 @@ registerView('apps-port', {
       }).join('');
     }
 
+    // 键控渲染（2.1）：应用名 + PID 作主键，端口/内存变化只刷新对应单元格。
+    // 每 5 秒整表重建的话，端口 chip 上的 hover 与横向滚动位置都会丢。
+    function mountAppsTable(host) {
+      return SPTable.mount(host, {
+        empty: '没有匹配的应用',
+        keyOf: (a) => `${a.name}:${a.pid || 0}`,
+        columns: [
+          { label: '应用', cellClass: 'cell-main', render: (a) => esc(a.name) },
+          { label: 'PID', cls: 'num', cellClass: 'num', render: (a) => a.pid || '-' },
+          { label: '用户', hideSm: true, render: (a) => esc(a.user) },
+          { label: '内存%', cls: 'num', cellClass: 'num', hideSm: true, render: (a) => (a.mem ? a.mem.toFixed(1) : '-') },
+          { label: '监听端口 / 访问入口', render: (a) => `<div class="port-list">${portChips(a.ports)}</div>` },
+          { label: '命令行', cellClass: 'cell-sub', hideSm: true, render: (a) => `<span title="${esc(a.cmdline)}">${esc((a.cmdline || '').slice(0, 64))}</span>` },
+        ],
+      });
+    }
+
     async function load() {
       // 同「进程管理」：节点先抓在手里；视图已被切走就让旧回调作废并关掉定时器
       const countEl = $('#apps-count');
@@ -2004,20 +2209,10 @@ registerView('apps-port', {
           || a.name.toLowerCase().includes(q)
           || (a.cmdline || '').toLowerCase().includes(q)
           || a.ports.some((p) => S(p.port).includes(q)));
-        table.innerHTML = rows.length ? `
-          <table class="data"><thead><tr>
-            <th>应用</th><th>PID</th><th>用户</th><th class="num">内存%</th>
-            <th>监听端口 / 访问入口</th><th>命令行</th></tr></thead>
-          <tbody>${rows.map((a) => `<tr>
-            <td class="cell-main">${esc(a.name)}</td>
-            <td class="num">${a.pid || '-'}</td>
-            <td>${esc(a.user)}</td>
-            <td class="num">${a.mem ? a.mem.toFixed(1) : '-'}</td>
-            <td><div class="port-list">${portChips(a.ports)}</div></td>
-            <td class="cell-sub" title="${esc(a.cmdline)}">${esc((a.cmdline || '').slice(0, 64))}</td>
-          </tr>`).join('')}</tbody></table>`
-          : '<div class="empty">没有匹配的应用</div>';
+        if (!appsTable) appsTable = mountAppsTable(table);
+        appsTable.update(rows);
       } catch (err) {
+        if (appsTable) { appsTable.destroy(); appsTable = null; }
         table.innerHTML = `<div class="empty">读取失败：${esc(err.message)}</div>`;
       }
     }
@@ -2084,6 +2279,39 @@ registerView('services', {
     let services = [];
     let reloadTimer = null;
     let loadSeq = 0;
+    let svTable = null;
+
+    // 键控渲染（2.1）：按 unit 复用 <tr>，只更新变化的单元格。
+    function mountServicesTable(host) {
+      return SPTable.mount(host, {
+        empty: '没有匹配的服务',
+        keyOf: (s) => s.unit,
+        columns: [
+          { label: '服务', cellClass: 'cell-main', render: (s) => esc(s.unit) },
+          { label: '状态', render: (s) => `${stateBadge(s)} <span class="cell-sub">${esc(s.sub)}</span>` },
+          { label: '开机自启', render: (s) => (s.enabled === 'enabled'
+            ? '<span class="badge ok">已启用</span>'
+            : `<span class="badge">${esc(s.enabled)}</span>`) },
+          { label: '描述', cellClass: 'cell-sub', hideSm: true, render: (s) => esc(s.description.slice(0, 70)) },
+          { label: '', cellClass: 'actions', render: (s) => `
+              <button class="btn sm ghost" data-act="logs">日志</button>
+              ${isInternal() ? (s.active === 'active'
+                ? `<button class="btn sm" data-act="restart">重启</button>
+                   <button class="btn sm danger" data-act="stop">停止</button>`
+                : `<button class="btn sm ok" data-act="start">启动</button>`)
+                + (s.enabled === 'enabled'
+                  ? `<button class="btn sm" data-act="disable">取消自启</button>`
+                  : `<button class="btn sm" data-act="enable">开机自启</button>`)
+                : ''}` },
+        ],
+        onAction: (key, action) => {
+          const service = services.find((item) => item.unit === key);
+          if (!service) return;
+          if (action === 'logs') showLogs(service);
+          else act(service, action, ['stop', 'restart', 'disable'].includes(action));
+        },
+      });
+    }
 
     const stateBadge = (s) => {
       if (s.active === 'active') return `<span class="badge ok">运行中</span>`;
@@ -2107,26 +2335,10 @@ registerView('services', {
         services = data.services;
         const countEl = $('#sv-count');
         if (countEl) countEl.textContent = `${data.total} 个服务`;
-        table.innerHTML = services.length ? `
-          <table class="data"><thead><tr><th>服务</th><th>状态</th><th>开机自启</th><th>描述</th><th></th></tr></thead>
-          <tbody>${services.map((s, index) => `<tr>
-            <td class="cell-main">${esc(s.unit)}</td>
-            <td>${stateBadge(s)} <span class="cell-sub">${esc(s.sub)}</span></td>
-            <td>${s.enabled === 'enabled' ? '<span class="badge ok">已启用</span>' : `<span class="badge">${esc(s.enabled)}</span>`}</td>
-            <td class="cell-sub">${esc(s.description.slice(0, 70))}</td>
-            <td class="actions">
-              <button class="btn sm ghost" data-act="logs" data-index="${index}">日志</button>
-              ${isInternal() ? (s.active === 'active'
-                ? `<button class="btn sm" data-act="restart" data-index="${index}">重启</button>
-                   <button class="btn sm danger" data-act="stop" data-index="${index}">停止</button>`
-                : `<button class="btn sm ok" data-act="start" data-index="${index}">启动</button>`)
-                + (s.enabled === 'enabled'
-                  ? `<button class="btn sm" data-act="disable" data-index="${index}">取消自启</button>`
-                  : `<button class="btn sm" data-act="enable" data-index="${index}">开机自启</button>`)
-                : ''}
-            </td></tr>`).join('')}</tbody></table>`
-          : '<div class="empty">没有匹配的服务</div>';
+        if (!svTable) svTable = mountServicesTable(table);
+        svTable.update(services);
       } catch (err) {
+        svTable = null;  // 下次成功时重建
         table.innerHTML = `<div class="empty">读取失败：${esc(err.message)}</div>`;
       }
     }
@@ -2168,16 +2380,6 @@ registerView('services', {
     $('#sv-search').oninput = () => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(load, 280);
-    };
-
-    $('#sv-table').onclick = (event) => {
-      const target = event.target.closest('[data-act]');
-      if (!target) return;
-      const service = services[Number(target.dataset.index)];
-      if (!service) return;
-      const action = target.dataset.act;
-      if (action === 'logs') showLogs(service);
-      else act(service, action, ['stop', 'restart', 'disable'].includes(action));
     };
 
     await load();
@@ -3590,6 +3792,7 @@ registerView('security', {
     let checkup = [];
     let auditDays = 7;
     let auditSource = '';
+    let auditAction = '';   // 按操作类型筛选（2.1）：下拉项来自 AUDIT_LABELS
     let auditQ = '';
     let auditEvents = [];
     let loginEvents = [];
@@ -3816,6 +4019,41 @@ registerView('security', {
 
     // ---------------- 审计日志 ----------------
 
+    // 事件类型的中文名（2.1 迭代 D）：后端 action 是给机器看的英文标识，
+    // 直接铺在表格里对中文用户等于没标签。查不到的历史/新类型回退原文，
+    // 不追求"全都有"——漏一个也不能显示成空白。
+    const AUDIT_LABELS = {
+      login: '登录', logout: '登出', login_failed: '登录失败', setup: '初始化',
+      change_password: '修改密码',
+      exec: '执行命令', exec_denied: '拒绝执行',
+      file_write: '写文件', file_upload: '上传文件', file_rename: '重命名',
+      file_move: '移动', file_mkdir: '新建目录', file_fetch: 'URL 拉取',
+      file_extract: '解压', file_delete: '删除', file_copy: '复制',
+      file_chmod: '修改权限', file_archive: '打包',
+      trash_restore: '回收站恢复', trash_purge: '回收站清理', trash_purge_all: '清空回收站',
+      service_action: '服务操作', process_signal: '进程信号', process_nice: '调整优先级',
+      power: '电源操作', mount: '挂载', umount: '卸载', net_tool: '网络工具',
+      firewall_rule: '防火墙规则',
+      token_created: '创建令牌', token_revoked: '吊销令牌', tokens_revoked_all: '吊销全部令牌',
+      sessions_revoked_others: '踢出其他会话', session_revoked: '吊销会话',
+      totp_setup: 'TOTP 初始化', totp_enabled: '启用 TOTP', totp_disabled: '关闭 TOTP',
+      totp_recovery_used: '使用恢复码', totp_recovery_regenerated: '重置恢复码',
+      totp_misconfigured: 'TOTP 配置异常',
+      ssh_key_add: '添加 SSH 密钥', ssh_key_remove: '删除 SSH 密钥',
+      cron_write: '写计划任务', task_run: '运行任务', proxy_reload: '重载反向代理',
+      docker_action: 'Docker 操作', db_probe: '数据库探测',
+      market_install: '应用市场注册',
+      backup_create: '创建备份', backup_upload: '上传备份', backup_delete: '删除备份',
+      audit_export: '导出审计', diagnostics_export: '导出诊断',
+      system_update: '系统更新', self_update: '面板更新',
+      self_health: '面板自检告警', retention: '保留策略清理',
+      recording_delete: '删除录制',
+    };
+
+    function auditLabel(action) {
+      return AUDIT_LABELS[action] || action;
+    }
+
     function auditTable(events) {
       if (!events.length) return '<div class="empty">没有匹配的审计记录</div>';
       return `<div class="table-wrap"><table class="data"><thead><tr>
@@ -3823,7 +4061,7 @@ registerView('security', {
         <th>来源 IP</th><th class="num">结果</th><th class="num">耗时</th></tr></thead>
         <tbody>${events.map((e) => `<tr>
           <td class="cell-sub">${datetime(e.time)}</td>
-          <td><span class="badge ${e.ok ? 'info' : 'danger'}">${esc(e.action)}</span></td>
+          <td><span class="badge ${e.ok ? 'info' : 'danger'}" title="${esc(e.action)}">${esc(auditLabel(e.action))}</span></td>
           <td class="cell-main" title="${esc(e.summary || '')}">${esc(e.target || '-')}
             ${e.summary ? `<span class="cell-sub">${esc(S(e.summary).slice(0, 60))}</span>` : ''}</td>
           <td>${e.source === 'agent' ? '<span class="badge warn">Agent</span>'
@@ -3848,9 +4086,9 @@ registerView('security', {
     }
 
     function buildAuditCsv(events) {
-      const header = ['时间', '动作', '来源', '来源IP', '执行者', '目标', '摘要', '结果', '退出码', '耗时'];
+      const header = ['时间', '动作', '动作标识', '来源', '来源IP', '执行者', '目标', '摘要', '结果', '退出码', '耗时'];
       const rows = events.map((e) => [
-        datetime(e.time), e.action, e.source, e.ip, e.actor, e.target, e.summary,
+        datetime(e.time), auditLabel(e.action), e.action, e.source, e.ip, e.actor, e.target, e.summary,
         e.ok ? '成功' : '失败', e.code == null ? '' : e.code,
         e.duration == null ? '' : `${e.duration}s`,
       ]);
@@ -3926,6 +4164,7 @@ registerView('security', {
       try {
         const params = new URLSearchParams({ days: S(auditDays), limit: '300' });
         if (auditSource) params.set('source', auditSource);
+        if (auditAction) params.set('action', auditAction);
         if (auditQ) params.set('q', auditQ);
         const data = await api.get(`/api/panel/audit/log?${params.toString()}`);
         auditEvents = data.events || [];
@@ -4075,6 +4314,11 @@ registerView('security', {
               <option value="7" ${auditDays === 7 ? 'selected' : ''}>最近 7 天</option>
               <option value="30" ${auditDays === 30 ? 'selected' : ''}>最近 30 天</option>
             </select>
+            <select class="input" id="sec-audit-action" style="width:140px">
+              <option value="" ${auditAction === '' ? 'selected' : ''}>全部操作</option>
+              ${Object.entries(AUDIT_LABELS).map(([key, label]) =>
+                `<option value="${key}" ${auditAction === key ? 'selected' : ''}>${esc(label)}</option>`).join('')}
+            </select>
             <select class="input" id="sec-audit-source" style="width:110px">
               <option value="" ${auditSource === '' ? 'selected' : ''}>全部来源</option>
               <option value="web" ${auditSource === 'web' ? 'selected' : ''}>面板</option>
@@ -4103,7 +4347,12 @@ registerView('security', {
       $('#sec-audit-search')?.addEventListener('click', () => {
         auditDays = Number($('#sec-audit-days').value || 7);
         auditSource = $('#sec-audit-source').value;
+        auditAction = $('#sec-audit-action').value;
         auditQ = ($('#sec-audit-q').value || '').trim();
+        loadAudit();
+      });
+      $('#sec-audit-action')?.addEventListener('change', () => {
+        auditAction = $('#sec-audit-action').value;
         loadAudit();
       });
       $('#sec-audit-export')?.addEventListener('click', () => exportAuditCsv());
@@ -5313,16 +5562,46 @@ registerView('settings', {
       </div>`;
     }
 
+    async function runSelfcheck() {
+      const box = $('#selfcheck-out');
+      if (!box) return;
+      box.innerHTML = '<div class="dim" style="font-size:12px">检测中…</div>';
+      try {
+        const d = await api.get('/api/panel/selfcheck');
+        const problems = d.problems || [];
+        const p = d.process || {};
+        box.innerHTML = `
+          ${problems.length
+            ? `<div class="badge danger">发现 ${problems.length} 个问题</div>
+               <ul style="margin:8px 0 0 18px;font-size:12.5px;line-height:1.8">${
+                 problems.map((x) => `<li>${esc(x)}</li>`).join('')}</ul>`
+            : '<span class="badge ok">未发现异常</span>'}
+          <div class="dim" style="font-size:12px;margin-top:8px;line-height:1.8">
+            事件循环卡顿 ${d.loop ? `${d.loop.last_ms} / 峰值 ${d.loop.max_ms}` : '-'} ms ·
+            fd ${p.fds ?? '-'} · 线程 ${p.threads ?? '-'} · 子进程 ${p.children ?? '-'} · RSS ${p.rss_mb ?? '-'} MB<br>
+            指标库 ${d.storage?.metrics_db_mb ?? '-'} MB（WAL ${d.storage?.metrics_wal_mb ?? '-'} MB）·
+            临时目录 ${d.storage?.tmp_mb ?? '-'} MB · 会话 ${d.sessions ?? '-'} ·
+            终端 ${d.terminal?.active ?? '-'}/${d.terminal?.max ?? '-'} · 日志流 ${d.log_streams?.active ?? '-'}/${d.log_streams?.max ?? '-'}<br>
+            采集延迟：指标 ${d.collector?.metrics_age_s ?? '-'}s · 进程 ${d.collector?.processes_age_s ?? '-'}s ·
+            审计队列 ${d.audit?.queued ?? '-'}/${d.audit?.capacity ?? '-'}${d.audit && d.audit.dropped ? `（已丢弃 ${d.audit.dropped} 条）` : ''}
+          </div>`;
+      } catch (err) {
+        box.innerHTML = `<div class="dim" style="font-size:12px">自检失败：${esc(err.message)}</div>`;
+      }
+    }
+
     function platformCard() {
-      if (!isInternal()) return '';
+      if (!canSelfcheck()) return '';
       return `<div class="card">
         <h2>自诊断与接口文档</h2>
         <div class="row" style="flex-wrap:wrap">
+          <button class="btn" data-act="selfcheck">运行面板自检</button>
           <button class="btn" data-act="diagnostics">下载自诊断包</button>
           <a class="btn ghost" href="/api/docs" target="_blank" rel="noopener noreferrer">接口文档</a>
           <a class="btn ghost" href="/api/openapi.json" target="_blank"
              rel="noopener noreferrer">OpenAPI</a>
         </div>
+        <div id="selfcheck-out" style="margin-top:10px"></div>
         <div class="dim" style="font-size:12px;margin-top:10px;line-height:1.7">
           诊断包含版本/脱敏配置/能力探测/最近指标与审计，
           <b>不含密码哈希、TOTP 密钥与 Agent 令牌</b>。
@@ -5473,15 +5752,23 @@ registerView('settings', {
       </div>`;
 
       const writeRootsCard = `<div class="card">
-        <h2>文件管理写权限（operator）</h2>
+        <h2>文件管理读 / 写权限（operator）</h2>
+        <label class="field"><span>operator 可读取的根目录（每行一个绝对路径，留空 = 只有管理员能读文件）</span>
+          <textarea class="input" rows="3" data-pref-list="files.read_roots"
+            data-original="${esc((prefsValues['files.read_roots'] || []).join('\n'))}"
+            placeholder="/var/log">${esc((prefsValues['files.read_roots'] || []).join('\n'))}</textarea></label>
         <label class="field"><span>operator 可写入的根目录（每行一个绝对路径，留空 = 只有管理员能写文件）</span>
           <textarea class="input" rows="3" data-pref-list="files.write_roots"
             data-original="${esc((prefsValues['files.write_roots'] || []).join('\n'))}"
             placeholder="/srv/website">${esc((prefsValues['files.write_roots'] || []).join('\n'))}</textarea></label>
+        ${numField('files.upload_max_bytes', '单个上传文件上限', '字节',
+          '默认 1073741824（1GiB）：超过后立即中断，且不会在目录里留下半成品')}
         <div class="dim" style="font-size:11.5px;line-height:1.7">
-          只对 operator 角色生效（viewer 与单密码模式不受影响）。面板配置目录、代码根目录、
-          以及路径里含 <span class="mono">.ssh</span> / <span class="mono">.gnupg</span> 的位置
-          对任何角色都禁止写入——写进去就等于 root。
+          只对 operator 角色生效（单密码模式不受影响，此时人人都是管理员）。读根同时约束
+          文件列表、查看、下载、搜索、打包与解压源——"能把文件带出去"同样只给管理员；
+          留空表示 operator 只能看日志/指标，碰不到文件。
+          路径里含 <span class="mono">.ssh</span> / <span class="mono">.gnupg</span> 的位置
+          对任何角色都禁止写入，非管理员也禁止读取。
         </div>
       </div>`;
 
@@ -5760,14 +6047,15 @@ serverpanel --show-mode          # 查看当前模式</div>
 
     async function savePrefs(patch, confirmText = '保存') {
       if (!patch || !Object.keys(patch).length) { toast('没有需要保存的改动'); return false; }
-      const needConfirm = 'security.trust_proxy' in patch || 'security.log_dirs' in patch;
+      const needConfirm = 'security.trust_proxy' in patch || 'security.log_dirs' in patch
+        || 'files.read_roots' in patch;
       if (needConfirm) {
         const ok = await confirmDialog({
           title: '确认修改安全相关设置', danger: 'security.log_dirs' in patch,
           confirmText, phrase: 'security.trust_proxy' in patch ? 'PROXY' : '',
           message: `将修改：<b class="mono">${esc(Object.keys(patch).join('、'))}</b><br>
             <span class="dim">开启信任代理会让来源判定改为读取 X-Forwarded-For；
-            扩展日志白名单会放宽可读范围。请确认当前部署确实需要。</span>`,
+            扩展日志白名单或文件读根会放宽可读范围。请确认当前部署确实需要。</span>`,
         });
         if (!ok) return false;
       }
@@ -6011,6 +6299,7 @@ serverpanel --show-mode          # 查看当前模式</div>
 
       const action = event.target.dataset?.act || event.target.closest('[data-act]')?.dataset.act;
       if (!action) return;
+      if (action === 'selfcheck') { runSelfcheck(); return; }
       if (action === 'diagnostics') {
         location.href = '/api/panel/diagnostics';
         return;
@@ -6074,6 +6363,8 @@ serverpanel --show-mode          # 查看当前模式</div>
       }
     }
     paint();
+    // 打开设置页就自动自检一次（只在有权限且卡片在场时）：出问题时第一眼能看到
+    if (canSelfcheck() && $('#selfcheck-out')) runSelfcheck();
   },
 });
 
@@ -6108,6 +6399,12 @@ async function applyLocale(locale) {
     } catch (err) {
       toast(`界面语言已切换，但未能保存到服务端：${err.message}`, 'warn');
     }
+  }
+  // 英文字典目前只覆盖导航 / 常用按钮 / 登录页（约 1% 的界面文案，可用
+  // tools/i18n_coverage.py 量化）。不说明的话，切过去看到满屏中文会被当成
+  // "切换坏了"或"翻译加载失败"。
+  if (I18N.locale === 'en-US' && locale === 'en-US') {
+    toast('英文翻译尚不完整：未覆盖的页面仍显示中文', 'warn');
   }
 }
 

@@ -245,6 +245,32 @@ class SessionStore:
     def ttl(self) -> int:
         return self._fixed_ttl if self._fixed_ttl is not None else prefs.session_ttl_seconds()
 
+    @property
+    def absolute_ttl(self) -> int:
+        """会话的绝对上限（从签发算起）：滑动续期不能越过它。
+
+        没有这一条时，被盗 cookie 只要每 12 小时被用一次就永久有效——
+        ``expires`` 每次续满，``created`` 从来没被检查过。
+        """
+        return prefs.session_absolute_ttl_seconds()
+
+    def _trim_user_sessions(self, keep_digest: str, username: str) -> None:
+        """同一账号的并发会话封顶：超出时踢掉最旧的（调用方已持锁）。
+
+        只对带用户名的会话生效——单密码模式的会话 ``username`` 为空，
+        历史上就是"一个密码、多设备随便登"，不在本次收紧范围内。
+        """
+        if not username:
+            return
+        limit = max(1, prefs.session_max_per_user())
+        mine = [(key, value) for key, value in self._sessions.items()
+                if key != keep_digest and value.get("username") == username]
+        if len(mine) < limit:
+            return
+        mine.sort(key=lambda item: item[1].get("created", 0))
+        for key, _value in mine[: len(mine) - limit + 1]:
+            self._sessions.pop(key, None)
+
     def _file(self) -> Path:
         return Path(config.path).parent / SESSIONS_FILE
 
@@ -310,6 +336,8 @@ class SessionStore:
             self._sessions[digest] = {"ip": ip, "created": now, "expires": now + self.ttl,
                                       "label": label, "username": username,
                                       "role": role, "user_id": user_id}
+            # 2.1：同一账号并发会话封顶（超出踢最旧），防止令牌无限堆积
+            self._trim_user_sessions(digest, username)
             self._prune()
             self._persist(force=True)
         return token
@@ -323,12 +351,21 @@ class SessionStore:
             session = self._sessions.get(digest)
             if session is None:
                 return None
-            if session["expires"] < time.time():
+            now = time.time()
+            if session["expires"] < now:
+                self._sessions.pop(digest, None)
+                self._persist()
+                return None
+            # 绝对有效期：无论滑动续期多少次，超过 created + absolute_ttl 就作废。
+            # 旧格式会话可能没有 created（1.4 之前签发），按"从现在起算"宽容处理，
+            # 避免升级瞬间把所有人踢下线。
+            created = session.get("created")
+            if created is not None and now - float(created) > self.absolute_ttl:
                 self._sessions.pop(digest, None)
                 self._persist()
                 return None
             if renew:
-                session["expires"] = time.time() + self.ttl  # 滑动续期
+                session["expires"] = now + self.ttl  # 滑动续期
                 self._persist()
             return dict(session)
 
@@ -352,6 +389,11 @@ class SessionStore:
         with self._lock:
             self._sessions.clear()
             self._persist(force=True)
+
+    def count(self) -> int:
+        """当前活跃会话数（自检 / 诊断用）。"""
+        with self._lock:
+            return len(self._sessions)
 
     def revoke_user(self, username: str) -> int:
         """吊销某个用户的全部会话（多用户改密 / 禁用时用）。返回吊销条数。"""
@@ -430,104 +472,11 @@ ROLE_OPERATOR = "operator"
 ROLE_ADMIN = "admin"
 ROLE_RANK = {ROLE_VIEWER: 1, ROLE_OPERATOR: 2, ROLE_ADMIN: 3}
 
-# 只读账号唯一放行的写操作：自己账号的密码 / TOTP / 退出登录
-VIEWER_WRITE_ALLOWED_PREFIXES = ("/api/auth/",)
-
-# viewer（只读账号）**能读**的路径白名单：只放监控类数据，其余一律 403。
-#
-# 2.0 的做法是「viewer 的 GET 全部放行」，结果 viewer 能 `GET
-# /api/panel/config/export?include_secrets=1` 拿到密码哈希与 TOTP 密钥、
-# 能读任意文件（`/api/files/read|download`）、能读终端录制原文（里面常有
-# 明文密码）、能翻审计日志。等于把「只读」做成了「能拿到 root 的一切」。
-#
-# 这里改成白名单（fail-closed）：新增端点默认对 viewer 关闭，不会因为漏登记
-# 而裸奔——operator 那套前缀黑名单在 2.0.1 就被绕过两次，黑名单不可靠。
-VIEWER_READ_ALLOWED = (
-    "/api/auth/",          # 自身账号：登录态、改密、2FA、退出
-    "/api/system/",        # 系统信息 / 指标 / 历史 / 网络 / 能力 / 版本
-    "/api/processes",      # 进程列表与详情（详情里的 environ 仅 admin，见 process_routes）
-    "/api/services",       # 服务列表与单元日志
-    "/api/logs",           # 日志白名单目录内的读取与跟随
-    "/api/apps",           # 应用与端口发现（只读）
-    "/api/storage/",       # 磁盘 / 挂载 / 目录体积 / S.M.A.R.T.（只读）
-    "/api/snippets",       # 代码片段（令牌只渲染占位符）
-    "/api/panel/market",   # 应用市场模板（只读）
-)
-
-
-def viewer_can_read(path: str) -> bool:
-    """viewer 的读权限判定（前缀匹配，fail-closed）。"""
-    for prefix in VIEWER_READ_ALLOWED:
-        if path == prefix.rstrip("/") or path.startswith(prefix):
-            return True
-    return False
-
-# operator 一律禁止的路径前缀（读也不行）：令牌、用户、配置导入导出、面板级参数
-# 以及三类「等同 root」的能力——网页终端（exec/PTY = 直接 shell）、
-# crontab 写入（= root 计划任务）、apt 应用更新（= 任意新代码以 root 落地）。
-OPERATOR_FORBIDDEN_PREFIXES = (
-    "/api/panel/users",
-    "/api/panel/config",
-    "/api/panel/prefs",
-    "/api/panel/listen",
-    "/api/panel/timezone",
-    "/api/panel/sessions",
-    "/api/panel/audit/export",
-    "/api/panel/logs/trim",
-    "/api/agent",
-    "/api/system/power",
-    "/api/system/self-update",
-    "/api/terminal",
-    "/api/panel/maintenance/cron",
-    "/api/panel/maintenance/updates",
-    # 会话录制是 root 终端的输入输出原文（可能含密码/密钥），属于终端能力的一部分
-    "/api/panel/recordings",
-)
-
-# operator 禁止的“方法与路径正则”组合。
-# 2.1.0 起按**能力类别**收口，而不是按功能名：路径黑名单只能堵已知入口，
-# 上一版 2.0.1 就出现了「堵了 HTTP 终端、漏了 WS 终端 / 常驻应用 / 文件写」。
-# 分类口径（任一成立即 admin-only）：
-#   A. 能执行任意命令（终端、常驻应用、市场安装）
-#   B. 能以 root 持久化（SSH 公钥、开机/守护任务）
-#   C. 能把 root 文件带出去（备份打包）
-#   D. 能改系统级状态（挂载、删除容器、防火墙、反代、Docker 删除）
-# 新增端点若落进这些类别，**必须**在这里显式登记，并在 tests/test_rbac_capabilities.py
-# 的能力矩阵里补一行——那条测试是防止下一轮再漏的闸门。
-_ADMIN_ONLY_ROUTES = (
-    # ---- D：系统级状态变更（沿用 2.0.1 既有条目）----
-    (re.compile(r"^/api/panel/infra/docker/containers/[^/]+$"), ("DELETE",), "Docker 容器删除"),
-    (re.compile(r"^/api/panel/infra/firewall/[^/]+$"), ("POST",), "防火墙规则变更"),
-    (re.compile(r"^/api/panel/infra/proxy/reload$"), ("POST",), "反向代理重载"),
-    # ---- A：能执行任意命令 ----
-    (re.compile(r"^/api/panel/apps$"), ("POST",), "常驻应用注册（命令即 shell）"),
-    (re.compile(r"^/api/panel/apps/[^/]+$"), ("PUT", "DELETE"), "常驻应用修改/删除"),
-    (re.compile(r"^/api/panel/apps/[^/]+/(?:start|stop|restart|probe)$"), ("POST",),
-     "常驻应用启停（执行其命令）"),
-    (re.compile(r"^/api/panel/apps/[^/]+/logs$"), ("DELETE",), "常驻应用日志清理"),
-    (re.compile(r"^/api/panel/market/[^/]+/install$"), ("POST",), "应用市场安装"),
-    # ---- B：以 root 持久化 ----
-    (re.compile(r"^/api/panel/infra/ssh/keys$"), ("POST", "DELETE"), "SSH 公钥写入"),
-    (re.compile(r"^/api/panel/boot(?:/.*)?$"), ("POST", "PUT", "DELETE", "PATCH"),
-     "开机/守护任务变更"),
-    # ---- C：把 root 文件带出去（备份可打包 /etc、/root 任意文件）----
-    (re.compile(r"^/api/panel/maintenance/backups(?:/.*)?$"), ("POST", "PUT", "DELETE"),
-     "备份创建/上传/删除"),
-    # ---- D：系统级状态变更（继续）----
-    (re.compile(r"^/api/storage(?:/.*)?$"), ("POST", "PUT", "DELETE", "PATCH"),
-     "存储挂载变更"),
-)
-
-# 说明（为什么不把下面这些也划成 admin-only）：
-# - `/api/services/<unit>/action`：单元名受限于本机已有服务，属有界、可回退的运维动作，
-#   operator 的职责正是这类操作，故保留；
-# - `/api/panel/infra/net/tool`：固定 argv 白名单，无法注入参数；
-# - `/api/panel/infra/databases/probe`：只读探测；
-# - `/api/panel/tasks/<id>/run`：任务命令由 admin 在配置里定义，operator 只能触发，不能改；
-# - `/api/panel/confirm`：确认令牌不是权限边界，operator 能触达的动作已在上面被拒，
-#   自签令牌拿不到额外能力（保留它是为了前端二次确认流程统一）。
-
-
+# 角色权限口径（谁能读什么、谁能确认什么动作）已全部收敛到
+# app/capabilities.py 的能力矩阵，这里只保留角色常量与判定入口。
+# 历史教训：viewer 白名单 + operator 前缀黑名单 + admin-only 正则 + 各路由的
+# require_internal + confirm 的动作表，同一端点要四处表态，漏一处即裸奔
+# （2.1 的 operator 可读任意 root 文件就是这样漏出来的）。
 
 def session_username(session: dict | None) -> str:
     """会话对应的用户名；单密码模式统一视为 admin。"""
@@ -544,10 +493,12 @@ def resolve_role(session: dict | None) -> str | None:
         return role if role in ROLE_RANK else ROLE_ADMIN
     user = config.find_user(session_username(session))
     if user is None:
-        # users 里没有对应记录：只有内置 admin 保留救援通道（配置被手工改坏、
-        # 或 users 列表被外部工具重写时，仍能用原单密码进面板救场），
-        # 其他账号一律视为已删除。
-        return ROLE_ADMIN if session_username(session) == ROLE_ADMIN else None
+        # 2.1：取消「内置 admin 无条件救援」。此前 users 列表里没有 admin 记录时，
+        # 任何带 username=admin 的历史会话都仍按 admin 放行 —— 删除 admin 记录
+        # （或外部工具把 users 重写掉）之后权限收不回来：旧 cookie 继续是 root。
+        # 救援改为本机 CLI（`serverpanel --set-password` / 手工修配置），
+        # 与"禁用/删除账号立即失效"的语义保持一致。
+        return None
     if user.get("disabled"):
         return None
     role = user.get("role")
@@ -563,27 +514,16 @@ def _attach_role(session: dict) -> dict:
 
 
 def rbac_denial(method: str, path: str, role: str) -> str:
-    """方法级权限判定。返回空串表示放行，否则返回给前端的拒绝原因。"""
-    if role == ROLE_ADMIN:
-        return ""
-    if role == ROLE_VIEWER:
-        if method in ("GET", "HEAD", "OPTIONS"):
-            # 读也按白名单：凭据类 / 文件类 / 审计 / 录制 / 用户与配置读取一律拒
-            if viewer_can_read(path):
-                return ""
-            return "只读账号（viewer）不能读取该数据（此项仅限管理员）"
-        if any(path.startswith(p) for p in VIEWER_WRITE_ALLOWED_PREFIXES):
-            return ""
-        return "只读账号（viewer）不能执行状态变更操作"
-    if role == ROLE_OPERATOR:
-        for prefix in OPERATOR_FORBIDDEN_PREFIXES:
-            if path == prefix or path.startswith(prefix + "/"):
-                return "该操作仅限管理员（admin）"
-        for pattern, methods, label in _ADMIN_ONLY_ROUTES:
-            if method in methods and pattern.match(path):
-                return f"{label}仅限管理员（admin）"
-        return ""
-    return "未知角色，操作被拒绝"
+    """方法级权限判定。返回空串表示放行，否则返回给前端的拒绝原因。
+
+    2.1：判定数据与逻辑都收敛到 ``app/capabilities.py``（能力矩阵）。此前这里
+    有一份 viewer 读白名单和两份 operator 黑名单（前缀 + 方法正则），与各路由的
+    ``require_internal``、``confirm`` 的动作表并称"同一端点四处表态"——加端点漏
+    一处就裸奔，2.1 的"operator 可读任意 root 文件"正是这么来的。
+    """
+    from .capabilities import denial
+
+    return denial(method, path, role)
 
 
 def request_denial(request: Request) -> str:

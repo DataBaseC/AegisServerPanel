@@ -49,6 +49,13 @@ ARCHIVE_STALE_SECONDS = 3600  # 进程崩溃遗留的打包临时目录，超过
 ARCHIVE_MAX_BYTES = 1024 ** 3  # 批量打包单次总体积上限（1GiB），防止一次请求写满临时分区
 FETCH_CHUNK = 256 * 1024
 FETCH_MAX_BYTES = 1024 * 1024 * 1024  # 单个远程文件上限 1GB
+# 单个上传文件上限（2.1 P0）：上传曾是唯一没有体积限制的落盘入口，
+# 一次请求即可写满根分区。实际值可由 prefs["files.upload_max_bytes"] 覆盖。
+UPLOAD_MAX_BYTES = 1024 * 1024 * 1024
+
+
+class UploadTooLarge(Exception):
+    """单个上传文件超过上限（内部信号，由路由层翻译成 failed 条目）。"""
 FETCH_TIMEOUT = 30                    # 远程拉取的连接/读超时（秒）
 OCTAL_RE = re.compile(r"^[0-7]{3,4}$")
 # 乐观锁时间戳的精度分界：小于该值视作秒级（1e12 秒 = 公元 33658 年，
@@ -208,6 +215,47 @@ def _authorize_write(session: dict | None, *paths: str) -> None:
         raise HTTPException(403, WRITE_SCOPE_HINT)
 
 
+READ_SCOPE_HINT = "该路径不在可读范围（管理员可在 设置→偏好 里配置 files.read_roots）"
+
+
+def _authorize_read(session: dict | None, *paths: str) -> None:
+    """文件读入口守卫（2.1 P0）：与写根对称的读根约束。
+
+    修复前的缺口：写操作有 ``_authorize_write``（写根 + 固定禁区），读操作
+    （read / download / list / search / archive / usage / extract）**零约束**，
+    于是 operator 一句 ``GET /api/files/read?path=/etc/shadow`` 就能把 root
+    文件带走——而 RBAC 里"能把 root 文件带出去"明确属于 admin-only（备份打包
+    就是按这条被划走的），文件接口却漏了。多用户模式下 operator 的职责是
+    "能干活但带不走东西"，这条链必须堵住。
+
+    规则与写根一致：单密码模式旁路（人人 admin，保持现网行为）、admin 不受限、
+    其余角色必须落在 ``prefs["files.read_roots"]`` 内（默认空 = 一律拒绝）。
+    路径先 realpath：``..``、父目录符号链接都能让"检查时"与"实际读取时"
+    变成两个位置。
+    """
+    targets = [path for path in paths if path]
+    if not targets:
+        return
+    if not config.has_users:
+        return  # 单密码模式 = 人人 admin，不改变既有部署行为
+    role = resolve_role(session)
+    if role == ROLE_ADMIN:
+        return
+    if role is None:
+        raise HTTPException(403, "账号已被删除或禁用，请重新登录")
+
+    resolved = [_resolved_write_path(target) for target in targets]
+    for target in resolved:
+        if {part.lower() for part in Path(target).parts} & WRITE_DENIED_COMPONENTS:
+            raise HTTPException(403, "用户凭据目录（.ssh / .gnupg）不能通过文件管理读取")
+
+    roots = [os.path.realpath(str(root)) for root in (prefs.get("files.read_roots") or [])]
+    for target in resolved:
+        if any(_path_within(root, target) for root in roots):
+            continue
+        raise HTTPException(403, READ_SCOPE_HINT)
+
+
 def _stage_write(path: str, content: str) -> str:
     """把新内容写进同目录的临时文件并 fsync，返回临时路径。
 
@@ -320,8 +368,10 @@ DIR_LIST_LIMIT = 5000
 
 
 @router.get("/list")
-async def list_dir(path: str = "/", show_hidden: bool = True, limit: int = DIR_LIST_LIMIT):
+async def list_dir(path: str = "/", show_hidden: bool = True, limit: int = DIR_LIST_LIMIT,
+                   _session: dict = Depends(require_internal)):
     full = _abs(path)
+    _authorize_read(_session, full)  # 列目录也是读：文件名/大小/属主同样是信息泄漏面
     if not os.path.exists(full):
         raise HTTPException(404, "路径不存在")
     if not os.path.isdir(full):
@@ -362,16 +412,20 @@ async def list_dir(path: str = "/", show_hidden: bool = True, limit: int = DIR_L
 
 
 @router.get("/stat")
-async def stat_path(path: str):
+async def stat_path(path: str, _session: dict = Depends(require_internal)):
     full = _abs(path)
+    _authorize_read(_session, full)
     if not os.path.lexists(full):
         raise HTTPException(404, "路径不存在")
     return _entry(os.path.dirname(full), os.path.basename(full))
 
 
 @router.get("/read")
-async def read_file(path: str, max_bytes: int = EDIT_LIMIT):
+async def read_file(path: str, max_bytes: int = EDIT_LIMIT,
+                    _session: dict = Depends(require_internal)):
     full = _abs(path)
+    # 读守卫必须在任何 IO 之前：operator 越权读 /etc/shadow 是 2.1 修掉的 P0
+    _authorize_read(_session, full)
     if not os.path.isfile(full):
         raise HTTPException(404, "文件不存在或不是普通文件")
     # 上限钳制在服务端：客户端传再大的 max_bytes 也只按 EDIT_LIMIT 读，
@@ -573,12 +627,16 @@ async def delete(body: DeleteBody, request: Request,
 
 
 @router.get("/download")
-async def download(background: BackgroundTasks, path: str = Query(...)):
+async def download(background: BackgroundTasks, path: str = Query(...),
+                   _session: dict = Depends(require_internal)):
     full = _abs(path)
+    _authorize_read(_session, full)  # 下载 = 把文件内容带出去，与 /read 同一条链
     if not os.path.lexists(full):
         raise HTTPException(404, "路径不存在")
     if os.path.isfile(full):
-        return FileResponse(full, filename=os.path.basename(full))
+        # identity：跳过 GZipMiddleware（大文件压不动，白白烧 CPU）
+        return FileResponse(full, filename=os.path.basename(full),
+                            headers={"Content-Encoding": "identity"})
     # 系统关键目录与文件系统根（"/"、盘符根、UNC 根）体量巨大且无下载意义，
     # 直接拒绝——否则一次请求就会尝试打包整个磁盘，写满临时分区
     normalized = os.path.abspath(full).rstrip("/") or "/"
@@ -602,7 +660,9 @@ async def download(background: BackgroundTasks, path: str = Query(...)):
         raise HTTPException(500, f"打包失败: {exc}")
     # FileResponse 发送完毕后删除临时目录；进程中途被杀时由 cleanup_stale_archives 兜底
     background.add_task(_rmtree_quiet, tmp_dir)
-    return FileResponse(archive, filename=os.path.basename(archive), media_type="application/zip")
+    return FileResponse(archive, filename=os.path.basename(archive),
+                        media_type="application/zip",
+                        headers={"Content-Encoding": "identity"})
 
 
 # ---------------------------------------------------------------- 批量移动 / 打包（1.6.0 F2）
@@ -752,6 +812,8 @@ async def archive(body: ArchiveBody, background: BackgroundTasks, request: Reque
     if not body.paths:
         raise HTTPException(400, "未指定要打包的路径")
     selected = _collect_archive_paths(body.paths)
+    # 打包 = 把内容带走，与 /download 同一条读链（RBAC 备注里 C 类"能带出 root 文件"）
+    _authorize_read(_session, *[path for path, _name in selected])
     # 注意：批量打包的产物落在**服务端自选**的系统临时目录（客户端拿响应体下载），
     # 不是用户指定的落点，因此不套写根白名单——否则 operator 连「打包下载」都会被 403。
     # 选中的源路径已由 _collect_archive_paths 做过读取范围校验。
@@ -773,7 +835,8 @@ async def archive(body: ArchiveBody, background: BackgroundTasks, request: Reque
         ip=client_ip(request),
     ))
     return FileResponse(archive_path, filename=os.path.basename(archive_path),
-                        media_type="application/zip")
+                        media_type="application/zip",
+                        headers={"Content-Encoding": "identity"})
 
 
 @router.post("/upload")
@@ -789,6 +852,9 @@ async def upload(
     if not os.path.isdir(target_dir):
         raise HTTPException(400, "上传目标必须是已存在的目录")
     saved, failed = [], []
+    # 上限取 prefs（可调），缺省 1GiB；单个文件逐个计数，不按请求总量判断
+    # （一次上传多个小文件是正常用法）。
+    limit = int(prefs.get("files.upload_max_bytes") or UPLOAD_MAX_BYTES)
     for upload_file in files:
         raw_name = (upload_file.filename or "unnamed").replace("\\", "/")
         parts = [p for p in raw_name.split("/") if p not in ("", ".", "..")]
@@ -837,19 +903,41 @@ async def upload(
                 failed.append({"name": raw_name, "error": f"备份原文件失败: {exc}"})
                 continue
 
-        def _save(dest: str = destination) -> None:
+        def _save(dest: str = destination, source=upload_file, cap: int = limit) -> None:
+            """边写边计数：超限立即中断，并删掉已写出的半成品。
+
+            不用 ``shutil.copyfileobj``：它没有"写够就停"的钩子，只能写完再判
+            大小——而这里要防的正是"把盘写满"本身。默认参数固化循环变量，
+            避免闭包在上传多文件时取到最后一个文件。
+            """
             os.makedirs(os.path.dirname(dest), exist_ok=True)
-            with open(dest, "wb") as fh:
-                shutil.copyfileobj(upload_file.file, fh, length=1024 * 1024)
+            written = 0
+            try:
+                with open(dest, "wb") as fh:
+                    while True:
+                        chunk = source.file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > cap:
+                            raise UploadTooLarge(cap)
+                        fh.write(chunk)
+            except BaseException:
+                # 半成品不能留在用户目录里（否则等于绕过上限写了个残文件）
+                with contextlib.suppress(OSError):
+                    os.unlink(dest)
+                raise
 
         try:
             await asyncio.to_thread(_save)  # 大文件写盘不阻塞事件循环
             saved.append(destination)
-        except OSError as exc:
+        except (UploadTooLarge, OSError) as exc:
             if pre_trash:
                 with contextlib.suppress(Exception):
                     trash.restore(pre_trash.entry_id)
-            failed.append({"name": raw_name, "error": str(exc)})
+            detail = (f"文件超过单次上传上限 {limit // (1024 ** 2)}MB"
+                      if isinstance(exc, UploadTooLarge) else str(exc))
+            failed.append({"name": raw_name, "error": detail})
         finally:
             await upload_file.close()
     audit.record(AuditEvent(
@@ -865,8 +953,10 @@ async def upload(
 
 
 @router.get("/search")
-async def search(path: str = "/", q: str = "", limit: int = 200):
+async def search(path: str = "/", q: str = "", limit: int = 200,
+                 _session: dict = Depends(require_internal)):
     full = _abs(path)
+    _authorize_read(_session, full)  # 搜索根先过读守卫；find 不跟随符号链接，子项随之受限
     if not q:
         raise HTTPException(400, "请输入搜索关键词")
     if not shell.available("find"):
@@ -915,14 +1005,16 @@ async def search(path: str = "/", q: str = "", limit: int = 200):
 
 
 @router.get("/usage")
-async def path_usage(path: str):
+async def path_usage(path: str, _session: dict = Depends(require_internal)):
     """查看单个路径占用的磁盘空间（目录递归统计）。"""
     full = _abs(path)
+    _authorize_read(_session, full)  # du 会返回目录体积与顶层条目名，与列目录同级
     if not os.path.exists(full):
         raise HTTPException(404, "路径不存在")
     if not shell.available("du"):
         return {"path": full, "size": None, "error": "缺少 du 命令"}
-    result = await shell.run(["du", "-x", "-sb", full], timeout=60)
+    result = await shell.run(["du", "-x", "-sb", full], timeout=60,
+                             dedupe_key=f"du:sb:{full}")
     size = None
     if result.ok and result.out:
         try:
@@ -1008,6 +1100,9 @@ def _extract(source: str, dest: str) -> int:
 async def extract(body: PathBody, request: Request,
                   _session: dict = Depends(require_internal)):
     source = _abs(body.path)
+    # 解压 = 读压缩包 + 写目标目录：源也必须过读守卫，否则 operator 把
+    # /root/secret.tar.gz 解到自己可写的目录，就完成了一次越权读取。
+    _authorize_read(_session, source)
     if not os.path.isfile(source):
         raise HTTPException(404, "压缩包不存在或不是普通文件")
     dest = _archive_dest(source)
@@ -1179,6 +1274,10 @@ async def chmod_path(body: ChmodBody, request: Request,
 @router.get("/trash")
 async def trash_list(_session: dict = Depends(require_internal)):
     """回收站列表（覆盖写/删除的自动备份）。"""
+    # 回收站里放的是被删除文件的本体，可能来自 /root、/etc 等 operator 读不到的
+    # 位置（restore 有写根守卫挡着，但"列表 + 体积"本身就是信息泄漏）。
+    if config.has_users and resolve_role(_session) != ROLE_ADMIN:
+        raise HTTPException(403, "回收站仅限管理员（其中可能包含 root 文件的副本）")
     entries = await asyncio.to_thread(trash.list)
     usage = await asyncio.to_thread(trash.usage)
     return {"entries": entries, "usage": usage}

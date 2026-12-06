@@ -9,7 +9,6 @@ import asyncio
 import os
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -17,8 +16,7 @@ sys.path.insert(0, str(ROOT))
 
 os.environ.setdefault("SERVERPANEL_CONFIG", str(Path(tempfile.mkdtemp()) / "config.json"))
 
-from app import apps as apps_mod  # noqa: E402
-from app.apps import AppError, normalize_definition, supervisor  # noqa: E402
+from app.apps import normalize_definition, supervisor  # noqa: E402
 
 
 def main() -> int:

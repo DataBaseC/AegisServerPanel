@@ -30,6 +30,8 @@ class MetricsSampler:
         self._last_energy: tuple[float, float] | None = None
         self._power_w: float | None = None
         self.history: deque[dict] = deque(maxlen=HISTORY_SIZE)
+        # 最近一次采样（采集与查询分离：HTTP 读它，不再自己采）
+        self._latest: dict | None = None
         # 首次调用只用于初始化基线
         psutil.cpu_percent(interval=None)
         psutil.cpu_percent(interval=None, percpu=True)
@@ -199,7 +201,18 @@ class MetricsSampler:
             from .metrics_store import store
 
             store.append(snapshot)
+        # 供 HTTP 读接口直接取（采集与查询分离，见 app/snapshot.py 的说明）：
+        # 请求不再触发采样，历史与速率基线只由后台采集器写。
+        self._latest = snapshot
         return snapshot
+
+    def latest(self) -> tuple[dict, float] | None:
+        """最近一次采样快照（**不触发采样**）。返回 ``(快照, 距今秒数)``。"""
+        with self._lock:
+            if self._latest is None:
+                return None
+            sampled_at = float(self._latest.get("time") or 0)
+            return self._latest, max(0.0, time.time() - sampled_at)
 
     def history_list(self) -> list[dict]:
         with self._lock:
@@ -287,26 +300,19 @@ def basic_info() -> dict:
 
 
 def top_processes(limit: int = 15, sort: str = "cpu") -> list[dict]:
-    fields = ["pid", "name", "username", "cpu_percent", "memory_percent", "memory_info", "cmdline", "status", "create_time"]
-    procs = []
-    for proc in psutil.process_iter(fields, ad_value=None):
-        info = proc.info
-        try:
-            mem_info = info.get("memory_info")
-            procs.append({
-                "pid": info["pid"],
-                "name": info["name"] or "?",
-                "user": info["username"] or "?",
-                "cpu": round(info["cpu_percent"] or 0.0, 1),
-                "mem": round(info["memory_percent"] or 0.0, 1),
-                "rss": mem_info.rss if mem_info else 0,
-                "status": info["status"] or "?",
-                "create_time": int(info["create_time"] or 0),
-                "cmdline": " ".join(info["cmdline"] or []) or info["name"] or "?",
-            })
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
+    """概览页的 Top N 进程：从后台快照取，不再自己扫一遍进程表（2.1）。
 
+    原实现每次请求都 ``process_iter`` 全表——它和「进程」页的列表接口是同一份
+    数据、同一种开销，只是字段少一点。现在两者共用后台快照，概览页多一个
+    标签页不再多一份系统调用。
+    """
+    from .snapshot import snapshots
+
+    got = snapshots.processes()
+    if got is None:
+        return []
+    rows, _age = got
     key = {"cpu": "cpu", "mem": "mem", "rss": "rss", "pid": "pid"}.get(sort, "cpu")
-    procs.sort(key=lambda p: p[key], reverse=(key != "pid"))
-    return procs[:limit]
+    selected = sorted(rows, key=lambda row: row.get(key, 0), reverse=(key != "pid"))
+    fields = ("pid", "name", "user", "cpu", "mem", "rss", "status", "create_time", "cmdline")
+    return [{field: row.get(field) for field in fields} for row in selected[:limit]]
